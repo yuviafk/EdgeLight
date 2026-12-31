@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3" xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" IgnorableNamespaces="uap uap3 desktop rescap">
+  <Identity Name="EdgeLight" Publisher="CN=EdgeLight" Version="0.2.0.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Edge light</DisplayName>
+    <PublisherDisplayName>Edge light</PublisherDisplayName>
+    <Logo>assets\logo50.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+  <Applications>
+    <Application Id="App" Executable="edgelight.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Edge light" Description="A line on the edge of your screen" BackgroundColor="transparent" Square150x150Logo="assets\logo150.png" Square44x44Logo="assets\logo44.png" />
+      <Extensions>
+        <desktop:Extension Category="windows.startupTask" Executable="edgelight.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="EdgeLightStart" Enabled="false" DisplayName="Edge light" />
+        </desktop:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <uap3:Capability Name="userNotificationListener" />
+  </Capabilities>
+</Package>

@@ -1,0 +1,586 @@
+//! Everything that waits on Windows: notifications, the playing song, volume.
+//! While the panel is closed it only looks for new notifications.
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use windows::core::{w, Result};
+use windows::Media::Control::*;
+use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Globalization::*;
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::System::Power::*;
+use windows::Win32::System::SystemInformation::*;
+use windows::Win32::System::Time::SystemTimeToFileTime;
+use windows::UI::Notifications::Management::*;
+use windows::UI::Notifications::*;
+
+use crate::app::{Clip, Sky, Tab};
+use crate::gfx::{decode, Pix};
+use crate::net::{self, Lyrics, Town};
+use crate::system::{self, Ctl, Proc, States};
+use crate::{ear, log, package, photos, post, reply};
+
+pub enum Cmd {
+    Shown(bool),
+    Media(&'static str, f64),
+    Dismiss(u32),
+    Clear,
+    Volume(f32),
+    /// The tab on view.
+    Look(Tab),
+    Bright(f32),
+    Press(Ctl, bool),
+    Close(Vec<isize>),
+    Town(String),
+    Open { app: String, aumid: String, who: String },
+    Reply { app: String, aumid: String, who: String, text: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub id: u32,
+    pub app: String,
+    pub aumid: String,
+    /// The website, when it came through a browser.
+    pub site: String,
+    pub who: String,
+    pub text: String,
+    /// Milliseconds since 1970.
+    pub ms: i64,
+}
+
+impl Note {
+    /// What its logo is kept under.
+    pub fn logo(&self) -> &str {
+        if self.site.is_empty() { &self.aumid } else { &self.site }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Song {
+    pub title: String,
+    pub artist: String,
+    pub len: f32,
+    pub at: f32,
+    pub playing: bool,
+}
+
+pub enum Msg {
+    /// The list, or nothing when Windows does not let us read it.
+    Notes(Option<Vec<Note>>),
+    Song(Option<Song>),
+    Art(Option<Vec<u8>>),
+    Logo(String, Pix),
+    /// The words of the song with this title.
+    Lyrics(String, Lyrics),
+    Sky(Sky),
+    States(States),
+    Programs(Vec<Proc>),
+    /// The picture of a person, by `photos::key`.
+    Photo(String, Vec<u8>),
+    /// A copied picture, and a small one to show.
+    Clip(Clip, Pix),
+    Volume(f32),
+    Bands(ear::Bands),
+    Replied { app: String, who: String, typed: bool, copied: bool },
+}
+
+/// Makes a copied picture small; a full screen takes a moment.
+pub fn picture(hwnd: isize, b: Vec<u8>) {
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let made = if b.starts_with(b"\x89PNG") { Ok(b) } else { crate::gfx::png(&b) }.and_then(|b| Ok((decode(&b, 320)?, b)));
+        match made {
+            Ok((p, b)) => post(hwnd, Msg::Clip(Clip::Picture(b.into()), p)),
+            Err(e) => log(&format!("copied picture: {e}")),
+        }
+    });
+}
+
+/// 100 ns ticks between 1601 and 1970.
+const EPOCH: i64 = 116_444_736_000_000_000;
+
+struct State {
+    hwnd: isize,
+    shown: bool,
+    tab: Tab,
+    awake: bool,
+    states: Option<States>,
+    states_at: Option<Instant>,
+    sky_at: Option<Instant>,
+    /// The song whose words were asked for, and how long to wait for its length.
+    sung: String,
+    sung_wait: u8,
+    media: Option<GlobalSystemMediaTransportControlsSessionManager>,
+    listener: Option<UserNotificationListener>,
+    notes: Option<Option<Vec<Note>>>,
+    song: Option<Option<Song>>,
+    volume: f32,
+    art_for: String,
+    art_tries: u8,
+    logos: HashSet<String>,
+    /// Whether the trouble with music is in the log already.
+    told: bool,
+    /// The last trouble with notifications, and with people's pictures.
+    odd: String,
+    faces_odd: &'static str,
+    faces: HashSet<u32>,
+    /// The website of each note that came through a browser.
+    sites: HashMap<u32, photos::Site>,
+    /// How often each note was looked up without finding a picture.
+    tries: HashMap<u32, u8>,
+}
+
+pub fn run(hwnd: isize, rx: &Receiver<Cmd>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let mut s = State { hwnd, shown: false, tab: Tab::Notes, awake: false, states: None, states_at: None, sky_at: None, sung: String::new(), sung_wait: 0, media: None, listener: listener(), notes: None, song: None, volume: -1., art_for: String::new(), art_tries: 0, logos: HashSet::new(), told: false, odd: String::new(), faces_odd: "", faces: HashSet::new(), sites: HashMap::new(), tries: HashMap::new() };
+    log(if s.listener.is_some() { "notifications: allowed" } else { "notifications: not available" });
+    let mut next = Instant::now();
+    loop {
+        match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(c) => {
+                if matches!(c, Cmd::Shown(true) | Cmd::Look(_) | Cmd::Press(..)) {
+                    next = Instant::now();
+                }
+                if let Err(e) = s.act(c) {
+                    log(&format!("action: {e}"));
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                s.look();
+                next = Instant::now() + Duration::from_millis(if s.shown { 1000 } else { 2500 });
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn browser(app: &str) -> bool {
+    ["edge", "chrome", "brave", "firefox", "opera", "vivaldi"].iter().any(|b| app.to_lowercase().contains(b))
+}
+
+fn listener() -> Option<UserNotificationListener> {
+    if !package::ours() {
+        return None;
+    }
+    let ask = || -> Result<Option<UserNotificationListener>> {
+        let l = UserNotificationListener::Current()?;
+        let ok = l.RequestAccessAsync()?.join()? == UserNotificationListenerAccessStatus::Allowed;
+        Ok(ok.then_some(l))
+    };
+    ask().unwrap_or_else(|e| {
+        log(&format!("notifications: {e}"));
+        None
+    })
+}
+
+impl State {
+    fn act(&mut self, c: Cmd) -> Result<()> {
+        match c {
+            Cmd::Shown(y) => {
+                self.shown = y;
+                if !y {
+                    // Nothing about music is needed until the next time.
+                    ear::listen(self.hwnd, false);
+                    self.media = None;
+                    self.song = None;
+                    self.art_for.clear();
+                }
+            }
+            Cmd::Media(what, sec) => {
+                let Some(x) = self.media.as_ref().and_then(|m| m.GetCurrentSession().ok()) else { return Ok(()) };
+                match what {
+                    "toggle" => x.TryTogglePlayPauseAsync()?.join()?,
+                    "next" => x.TrySkipNextAsync()?.join()?,
+                    "prev" => x.TrySkipPreviousAsync()?.join()?,
+                    _ => x.TryChangePlaybackPositionAsync((sec * 1e7) as i64)?.join()?,
+                };
+            }
+            Cmd::Dismiss(id) => {
+                if let Some(l) = &self.listener {
+                    l.RemoveNotification(id)?;
+                }
+            }
+            Cmd::Clear => {
+                if let Some(l) = &self.listener {
+                    l.ClearNotifications()?;
+                }
+            }
+            Cmd::Volume(v) => {
+                self.volume = v;
+                unsafe { endpoint()?.SetMasterVolumeLevelScalar(v.clamp(0., 1.), std::ptr::null())? };
+            }
+            Cmd::Look(t) => {
+                self.tab = t;
+                self.states_at = None;
+            }
+            Cmd::Bright(k) => system::set_brightness(k),
+            Cmd::Press(c, on) => {
+                system::press(c, on, &mut self.awake);
+                (self.states, self.states_at) = (None, None);
+            }
+            Cmd::Close(w) => system::close(&w),
+            Cmd::Town(name) => {
+                self.sky_at = Some(Instant::now());
+                let hwnd = self.hwnd;
+                std::thread::spawn(move || match net::town(&name) {
+                    Ok(Some(t)) => {
+                        let _ = std::fs::write(town_file(), format!("{}\t{}\t{}", t.name, t.lat, t.lon));
+                        look_up(hwnd, &t);
+                    }
+                    Ok(None) => post(hwnd, Msg::Sky(Sky::Ask("No town is called that. Try another spelling."))),
+                    Err(e) => {
+                        log(&format!("weather: {e}"));
+                        post(hwnd, Msg::Sky(Sky::Ask("Could not reach the weather service. Check the internet.")));
+                    }
+                });
+            }
+            Cmd::Open { app, aumid, who } => {
+                std::thread::spawn(move || reply::open_chat(&app, &aumid, &who));
+            }
+            Cmd::Reply { app, aumid, who, text } => {
+                let hwnd = self.hwnd;
+                std::thread::spawn(move || {
+                    let (typed, copied) = reply::send(hwnd, &app, &aumid, &who, &text);
+                    post(hwnd, Msg::Replied { app, who, typed, copied });
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn look(&mut self) {
+        let mut n = self.notes();
+        if let Some(v) = &mut n {
+            self.photos(v);
+        }
+        if self.notes.as_ref() != Some(&n) {
+            self.notes = Some(n.clone());
+            post(self.hwnd, Msg::Notes(n));
+        }
+        if !self.shown {
+            return;
+        }
+        let old = |t: Option<Instant>, s: u64| t.is_none_or(|t| t.elapsed().as_secs() >= s);
+        if self.tab == Tab::Controls && old(self.states_at, 3) {
+            self.states_at = Some(Instant::now());
+            let s = Some(system::states(self.awake));
+            if s != self.states {
+                self.states.clone_from(&s);
+                s.map(|s| post(self.hwnd, Msg::States(s)));
+            }
+        }
+        if self.tab == Tab::Apps && old(self.states_at, 2) {
+            self.states_at = Some(Instant::now());
+            post(self.hwnd, Msg::Programs(system::programs()));
+        }
+        if self.tab == Tab::Clock && old(self.sky_at, 30 * 60) {
+            if let Some(t) = town() {
+                self.sky_at = Some(Instant::now());
+                let hwnd = self.hwnd;
+                std::thread::spawn(move || look_up(hwnd, &t));
+            }
+        }
+        if self.media.is_none() {
+            self.media = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|o| o.join()).inspect_err(|e| {
+                if !std::mem::replace(&mut self.told, true) {
+                    log(&format!("music: {e}"));
+                }
+            }).ok();
+        }
+        let s = self.song().ok().flatten();
+        if self.song.as_ref() != Some(&s) {
+            self.song = Some(s.clone());
+            post(self.hwnd, Msg::Song(s.clone()));
+        }
+        if let Some(s) = s {
+            self.sing(&s);
+        }
+        ear::listen(self.hwnd, self.tab == Tab::Music && matches!(&self.song, Some(Some(s)) if s.playing));
+        if let Ok(v) = unsafe { endpoint().and_then(|e| e.GetMasterVolumeLevelScalar()) } {
+            if (v - self.volume).abs() > 0.004 {
+                self.volume = v;
+                post(self.hwnd, Msg::Volume(v));
+            }
+        }
+    }
+
+    /// Asks once for the words of each song.
+    fn sing(&mut self, s: &Song) {
+        let key = format!("{}\n{}", s.title, s.artist);
+        if self.sung == key || self.tab != Tab::Music {
+            return;
+        }
+        // A new song has no length for a moment, and the words depend on it.
+        if s.len <= 0. && self.sung_wait < 3 {
+            self.sung_wait += 1;
+            return;
+        }
+        (self.sung, self.sung_wait) = (key, 0);
+        let (hwnd, s) = (self.hwnd, s.clone());
+        std::thread::spawn(move || {
+            let l = net::lyrics(&s.title, &s.artist, s.len);
+            post(hwnd, Msg::Lyrics(s.title, l));
+        });
+    }
+
+    /// Looks for pictures of people who wrote, three times for each message,
+    /// and names the website instead of the browser.
+    fn photos(&mut self, v: &mut [Note]) {
+        self.tries.retain(|id, _| v.iter().any(|n| n.id == *id));
+        self.sites.retain(|id, _| v.iter().any(|n| n.id == *id));
+        self.faces.retain(|id| v.iter().any(|n| n.id == *id));
+        let new: Vec<&Note> = v.iter().filter(|n| !self.faces.contains(&n.id) && self.tries.get(&n.id).is_none_or(|t| *t < 3)).collect();
+        let found = if new.is_empty() { Vec::new() } else { photos::find(&new) };
+        for (n, (p, site)) in new.iter().zip(found) {
+            if let Some(s) = site {
+                self.sites.insert(n.id, s);
+            }
+            *self.tries.entry(n.id).or_default() += 1;
+            let what = match p {
+                Ok(b) => {
+                    self.faces.insert(n.id);
+                    post(self.hwnd, Msg::Photo(photos::key(n), b));
+                    "found"
+                }
+                Err(e) => e,
+            };
+            // Only what went wrong, never who wrote.
+            if self.faces_odd != what {
+                self.faces_odd = what;
+                log(&format!("photo from {}: {what}", n.app));
+            }
+        }
+        for n in v {
+            let s = self.sites.get(&n.id).cloned();
+            if let Some(s) = &s {
+                n.site.clone_from(&s.host);
+            }
+            if n.site.is_empty() {
+                continue;
+            }
+            n.app = photos::called(&n.site);
+            if n.aumid.contains("MicrosoftEdge") {
+                // Edge has no entry of its own for a website that Windows could open.
+                n.aumid = format!("{}https://{}/", reply::EDGE, n.site);
+            }
+            if self.logos.insert(n.site.clone()) {
+                let (hwnd, site, file) = (self.hwnd, n.site.clone(), s.and_then(|s| s.logo));
+                std::thread::spawn(move || {
+                    unsafe {
+                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    }
+                    // Edge keeps the logo on this computer; else the website is asked.
+                    let own = file.and_then(|p| std::fs::read(p).ok()).and_then(|b| decode(&b, 64).ok());
+                    let from = if own.is_some() { "on this computer" } else { "from the website" };
+                    let p = own.or_else(|| net::logo(&site).and_then(|b| decode(&b, 64).ok()));
+                    log(&format!("logo of a website, {from}: {}", if p.is_some() { "found" } else { "not found" }));
+                    p.map(|p| post(hwnd, Msg::Logo(site, p)));
+                });
+            }
+        }
+    }
+
+    fn notes(&mut self) -> Option<Vec<Note>> {
+        if self.listener.is_none() && package::ours() {
+            // The switch in Windows may have been turned on since.
+            let l = UserNotificationListener::Current().ok()?;
+            if l.GetAccessStatus().ok()? == UserNotificationListenerAccessStatus::Allowed {
+                self.listener = Some(l);
+            }
+        }
+        let l = self.listener.clone()?;
+        let list = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.join());
+        let list = match list {
+            Ok(l) => l,
+            Err(e) => {
+                self.odd(&e);
+                if l.GetAccessStatus().is_ok_and(|s| s != UserNotificationListenerAccessStatus::Allowed) {
+                    self.listener = None;
+                    return None;
+                }
+                // One failed look says nothing about the messages.
+                return self.notes.clone().flatten();
+            }
+        };
+        let mut v: Vec<Note> = list.into_iter().filter_map(|n| self.note(&n).inspect_err(|e| self.odd(e)).ok()).collect();
+        v.sort_by_key(|n| std::cmp::Reverse(n.ms));
+        v.truncate(60);
+        Some(v)
+    }
+
+    fn note(&mut self, n: &UserNotification) -> Result<Note> {
+        // Some apps leave out their name or use an older layout: shown with what there is.
+        let info = n.AppInfo();
+        let d = info.as_ref().map_err(Clone::clone).and_then(|i| i.DisplayInfo());
+        let app = d.as_ref().map_err(Clone::clone).and_then(|d| d.DisplayName()).map(|s| s.to_string_lossy()).unwrap_or_else(|e| {
+            self.odd(&e);
+            "An app".into()
+        });
+        let aumid = info.and_then(|i| i.AppUserModelId()).map(|s| s.to_string_lossy()).unwrap_or_default();
+        if !aumid.is_empty() && self.logos.insert(aumid.clone()) {
+            // The Start menu knows the icons of all apps, notifications only some.
+            let p = system::icon(&aumid).or_else(|_| decode(&bytes(&d?.GetLogo(windows::Foundation::Size { Width: 48., Height: 48. })?.into())?, 64));
+            match p {
+                Ok(p) => post(self.hwnd, Msg::Logo(aumid.clone(), p)),
+                Err(e) => log(&format!("icon of {app}: {e}")),
+            }
+        }
+        let texts = n.Notification().and_then(|x| x.Visual()).and_then(|v| {
+            let b = v.GetBinding(&KnownNotificationBindings::ToastGeneric()?).or_else(|_| v.Bindings()?.GetAt(0))?;
+            b.GetTextElements()
+        });
+        let texts: Vec<_> = texts.inspect_err(|e| self.odd(e)).map(|t| t.into_iter().collect()).unwrap_or_default();
+        let mut lines = texts.into_iter().filter_map(|t| t.Text().ok()).map(|s| s.to_string_lossy()).filter(|s| !s.trim().is_empty());
+        let who = lines.next().unwrap_or_else(|| app.clone());
+        let mut lines: Vec<String> = lines.collect();
+        // A browser tells the website in a line of its own.
+        let id = n.Id()?;
+        let site = lines.iter().rposition(|l| photos::host(l).is_some()).filter(|_| browser(&app)).map(|i| lines.remove(i)).and_then(|l| photos::host(&l)).unwrap_or_default();
+        let text = lines.iter().flat_map(|l| l.lines()).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n").chars().take(600).collect();
+        Ok(Note { id, app, aumid, site, who, text, ms: (n.CreationTime()?.UniversalTime - EPOCH) / 10_000 })
+    }
+
+    fn odd(&mut self, e: &windows::core::Error) {
+        let e = format!("notifications: {e}");
+        if self.odd != e {
+            log(&e);
+            self.odd = e;
+        }
+    }
+
+    fn song(&mut self) -> Result<Option<Song>> {
+        let Some(m) = &self.media else { return Ok(None) };
+        let x = m.GetCurrentSession()?;
+        let p = x.TryGetMediaPropertiesAsync()?.join()?;
+        let (title, artist) = (p.Title()?.to_string_lossy(), p.Artist()?.to_string_lossy());
+        if title.is_empty() {
+            return Ok(None);
+        }
+        let line = x.GetTimelineProperties()?;
+        let playing = x.GetPlaybackInfo()?.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+        let start = line.StartTime()?.Duration;
+        let len = (line.EndTime()?.Duration - start) as f64 / 1e7;
+        let mut at = (line.Position()?.Duration - start) as f64 / 1e7;
+        let seen = line.LastUpdatedTime()?.UniversalTime;
+        if playing && seen > EPOCH {
+            at += (now() - seen).max(0) as f64 / 1e7;
+        }
+        let key = format!("{title}\n{artist}");
+        if self.art_for != key {
+            self.art_for = key;
+            self.art_tries = 0;
+            post(self.hwnd, Msg::Art(None));
+        }
+        // Browsers hand over the picture a moment after the title.
+        if self.art_tries < 6 {
+            self.art_tries += 1;
+            if let Ok(b) = p.Thumbnail().and_then(|t| bytes(&t)) {
+                self.art_tries = 6;
+                post(self.hwnd, Msg::Art(Some(b)));
+            }
+        }
+        Ok(Some(Song { title, artist, len: len.max(0.) as f32, at: at.clamp(0., len.max(0.)).round() as f32, playing }))
+    }
+}
+
+pub fn now() -> i64 {
+    let f = unsafe { GetSystemTimeAsFileTime() };
+    (i64::from(f.dwHighDateTime) << 32) | i64::from(f.dwLowDateTime)
+}
+pub fn now_ms() -> i64 {
+    (now() - EPOCH) / 10_000
+}
+
+fn bytes(s: &IRandomAccessStreamReference) -> Result<Vec<u8>> {
+    let s = s.OpenReadAsync()?.join()?;
+    let n = s.Size()?.min(4 << 20) as u32;
+    let r = DataReader::CreateDataReader(&s)?;
+    r.LoadAsync(n)?.join()?;
+    let mut b = vec![0u8; r.UnconsumedBufferLength()? as usize];
+    r.ReadBytes(&mut b)?;
+    if b.is_empty() {
+        return Err(windows::Win32::Foundation::E_FAIL.into());
+    }
+    Ok(b)
+}
+
+unsafe fn endpoint() -> Result<IAudioEndpointVolume> {
+    let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    e.GetDefaultAudioEndpoint(eRender, eMultimedia)?.Activate(CLSCTX_ALL, None)
+}
+
+/// Milliseconds since 1970 as the clock on the wall counts them.
+pub fn local_ms() -> i64 {
+    let mut f = FILETIME::default();
+    let _ = unsafe { SystemTimeToFileTime(&GetLocalTime(), &mut f) };
+    (((i64::from(f.dwHighDateTime) << 32) | i64::from(f.dwLowDateTime)) - EPOCH) / 10_000
+}
+
+/// How this person's Windows writes times and begins the week.
+pub struct Local {
+    h24: bool,
+    /// 0 is Monday.
+    pub first_day: i64,
+}
+impl Local {
+    pub fn get() -> Self {
+        let ask = |what| {
+            let mut b = [0u16; 8];
+            let n = unsafe { GetLocaleInfoEx(None, what, Some(&mut b)) };
+            (n > 0).then(|| i64::from(b[0]) - 48).unwrap_or(0)
+        };
+        Self { h24: ask(LOCALE_ITIME) == 1, first_day: ask(LOCALE_IFIRSTDAYOFWEEK) }
+    }
+    pub fn time(&self, ms: i64) -> String {
+        let m = ms.div_euclid(60_000).rem_euclid(1440);
+        if self.h24 { format!("{:02}:{:02}", m / 60, m % 60) } else { format!("{}:{:02} {}", (m / 60 + 11) % 12 + 1, m % 60, if m < 720 { "AM" } else { "PM" }) }
+    }
+}
+
+/// Battery, memory and the Windows drive: name, words, how full.
+pub fn laptop() -> [(&'static str, String, f32); 3] {
+    let mut p = SYSTEM_POWER_STATUS::default();
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    let (mut free, mut all) = (0u64, 0u64);
+    unsafe {
+        let _ = GetSystemPowerStatus(&mut p);
+        let _ = GlobalMemoryStatusEx(&mut m);
+        let _ = GetDiskFreeSpaceExW(w!("C:\\"), Some(&mut free), Some(&mut all), None);
+    }
+    let bat = match p.BatteryLifePercent {
+        n @ 0..=100 => (if p.ACLineStatus == 1 { "Charging" } else { "Battery" }, format!("{n}%"), f32::from(n) / 100.),
+        _ => ("Battery", "None".into(), 0.),
+    };
+    let used = 1. - free as f32 / all.max(1) as f32;
+    [bat, ("Memory used", format!("{}%", m.dwMemoryLoad), m.dwMemoryLoad as f32 / 100.), ("Drive C", format!("{} GB free", free >> 30), used)]
+}
+
+pub fn town_file() -> std::path::PathBuf {
+    crate::data_dir().join("town.txt")
+}
+fn town() -> Option<Town> {
+    let s = std::fs::read_to_string(town_file()).ok()?;
+    let mut p = s.split('\t');
+    Some(Town { name: p.next()?.into(), lat: p.next()?.trim().parse().ok()?, lon: p.next()?.trim().parse().ok()? })
+}
+fn look_up(hwnd: isize, t: &Town) {
+    match net::weather(t) {
+        Ok(Some(w)) => post(hwnd, Msg::Sky(Sky::Ready(w))),
+        r => {
+            if let Err(e) = r {
+                log(&format!("weather: {e}"));
+            }
+            post(hwnd, Msg::Sky(Sky::Ask("Could not reach the weather service. Check the internet.")));
+        }
+    }
+}
