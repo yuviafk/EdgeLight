@@ -72,3 +72,7 @@ The panel's look and its way of taking colours follow
 [PixelPerch](https://github.com/Rover1218/PixelPerch) (MIT). The icons are
 [Tabler Icons](https://tabler.io/icons) (MIT). Their notices are in
 [pkg/LICENSES.txt](pkg/LICENSES.txt).
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
