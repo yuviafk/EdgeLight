@@ -36,6 +36,19 @@ pub enum Cmd {
     Bright(f32),
     Press(Ctl, bool),
     Close(Vec<isize>),
+    /// Bring a window to the front.
+    Switch(isize),
+    /// The pop-up is coming, so what plays has to be up to date.
+    Glance,
+    /// Show the music of this one.
+    Source(String),
+    /// The page of a call shows the sound.
+    Hear(bool),
+    Call(crate::discord::Do),
+    /// Small pictures of files are wanted.
+    Thumbs(Vec<String>),
+    /// Open a file with its own program.
+    OpenFile(String),
     Town(String),
     Open { app: String, aumid: String, who: String },
     Reply { app: String, aumid: String, who: String, text: String },
@@ -85,6 +98,11 @@ pub enum Msg {
     Photo(String, Vec<u8>),
     /// A copied picture, and a small one to show.
     Clip(Clip, Pix),
+    Call(Option<crate::discord::Call>),
+    /// Who came into the call and who went, and the channel.
+    Moved { joined: Vec<String>, left: Vec<String>, channel: String },
+    /// Everything that plays, by its id and name, and which one is shown.
+    Sources(Vec<(String, String)>, usize),
     Volume(f32),
     Bands(ear::Bands),
     Replied { app: String, who: String, typed: bool, copied: bool },
@@ -109,6 +127,12 @@ const EPOCH: i64 = 116_444_736_000_000_000;
 
 struct State {
     hwnd: isize,
+    hearing: bool,
+    /// The source that was chosen by hand, which music apps played the last
+    /// time, and what was told.
+    pinned: Option<String>,
+    played: HashSet<String>,
+    sources: (Vec<(String, String)>, usize),
     shown: bool,
     tab: Tab,
     awake: bool,
@@ -117,6 +141,8 @@ struct State {
     sky_at: Option<Instant>,
     /// The song whose words were asked for, and how long to wait for its length.
     sung: String,
+    /// The song of the last look.
+    last: String,
     sung_wait: u8,
     media: Option<GlobalSystemMediaTransportControlsSessionManager>,
     listener: Option<UserNotificationListener>,
@@ -139,17 +165,34 @@ struct State {
 }
 
 pub fn run(hwnd: isize, rx: &Receiver<Cmd>) {
+    let (call, calls) = std::sync::mpsc::channel();
+    std::thread::spawn(move || crate::discord::run(hwnd, &calls));
+    let (tx, rest) = std::sync::mpsc::channel();
+    std::thread::spawn(move || work(hwnd, &rest));
+    // Muting must not wait for lyrics or the list of programs.
+    while let Ok(c) = rx.recv() {
+        let _ = match c {
+            Cmd::Call(d) => call.send(d).is_ok(),
+            c => tx.send(c).is_ok(),
+        };
+    }
+}
+fn work(hwnd: isize, rx: &Receiver<Cmd>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let mut s = State { hwnd, shown: false, tab: Tab::Notes, awake: false, states: None, states_at: None, sky_at: None, sung: String::new(), sung_wait: 0, media: None, listener: listener(), notes: None, song: None, volume: -1., art_for: String::new(), art_tries: 0, logos: HashSet::new(), told: false, odd: String::new(), faces_odd: "", faces: HashSet::new(), sites: HashMap::new(), tries: HashMap::new() };
+    let mut s = State { hwnd, hearing: false, pinned: None, played: HashSet::new(), sources: (vec![], 0), shown: false, tab: Tab::Notes, awake: false, states: None, states_at: None, sky_at: None, sung: String::new(), last: String::new(), sung_wait: 0, media: None, listener: listener(), notes: None, song: None, volume: -1., art_for: String::new(), art_tries: 0, logos: HashSet::new(), told: false, odd: String::new(), faces_odd: "", faces: HashSet::new(), sites: HashMap::new(), tries: HashMap::new() };
     log(if s.listener.is_some() { "notifications: allowed" } else { "notifications: not available" });
     let mut next = Instant::now();
     loop {
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
-            Ok(c) => {
-                if matches!(c, Cmd::Shown(true) | Cmd::Look(_) | Cmd::Press(..)) {
+            Ok(c) => for c in newest(c, rx, |a, b| matches!((a, b), (Cmd::Volume(_), Cmd::Volume(_)) | (Cmd::Bright(_), Cmd::Bright(_)))) {
+                if matches!(c, Cmd::Shown(true) | Cmd::Look(_) | Cmd::Press(..) | Cmd::Glance | Cmd::Source(_) | Cmd::Hear(_)) {
                     next = Instant::now();
+                }
+                // The player needs a moment; then it is asked what it really did.
+                if matches!(c, Cmd::Media(..)) {
+                    next = Instant::now() + Duration::from_millis(350);
                 }
                 if let Err(e) = s.act(c) {
                     log(&format!("action: {e}"));
@@ -164,6 +207,18 @@ pub fn run(hwnd: isize, rx: &Receiver<Cmd>) {
     }
 }
 
+/// Everything that waits. Of values that follow each other while a knob is
+/// pulled only the last counts; setting them all would lag behind the hand.
+pub fn newest<T>(first: T, rx: &Receiver<T>, replaces: impl Fn(&T, &T) -> bool) -> Vec<T> {
+    let mut v = vec![first];
+    for n in rx.try_iter() {
+        if v.last().is_some_and(|l| replaces(l, &n)) {
+            v.pop();
+        }
+        v.push(n);
+    }
+    v
+}
 fn browser(app: &str) -> bool {
     ["edge", "chrome", "brave", "firefox", "opera", "vivaldi"].iter().any(|b| app.to_lowercase().contains(b))
 }
@@ -183,21 +238,40 @@ fn listener() -> Option<UserNotificationListener> {
     })
 }
 
+/// Whether an app is for music, and not for videos and everything else. The
+/// long word is YouTube Music, installed from Chrome or Brave.
+fn is_music(id: &str) -> bool {
+    let id = id.to_lowercase();
+    ["spotify", "applemusic", "itunes", "music.youtube", "youtube-music", "youtubemusic", "youtube music", "cinhimbnkkaeohfgghhklpknlkffjgod", "amazonmusic", "amazon music", "tidal", "deezer", "qobuz", "soundcloud", "saavn", "gaana", "wynk", "zunemusic", "musicbee", "foobar2000", "aimp", "winamp"].iter().any(|n| id.contains(n))
+}
+/// The chosen source while it is there; else a music app, rather one that
+/// plays; else what Windows thinks.
+fn pick(all: &[(String, bool)], current: &str, pinned: Option<&str>) -> Option<usize> {
+    let find = |f: &dyn Fn(&(String, bool)) -> bool| all.iter().position(f);
+    find(&|s| Some(s.0.as_str()) == pinned).or_else(|| find(&|s| s.1 && is_music(&s.0))).or_else(|| find(&|s| is_music(&s.0))).or_else(|| find(&|s| s.0 == current)).or((!all.is_empty()).then_some(0))
+}
+fn source_name(id: &str) -> String {
+    let l = id.to_lowercase();
+    if let Some(n) = [("spotify", "Spotify"), ("applemusic", "Apple Music"), ("itunes", "iTunes"), ("music.youtube", "YT Music"), ("youtube-music", "YT Music"), ("youtubemusic", "YT Music"), ("cinhimbnk", "YT Music"), ("edge", "Edge"), ("brave", "Brave"), ("chrome", "Chrome"), ("firefox", "Firefox"), ("308046b0af4a39cb", "Firefox"), ("opera", "Opera"), ("vlc", "VLC"), ("zunemusic", "Media Player"), ("amazon", "Amazon Music"), ("whatsapp", "WhatsApp"), ("discord", "Discord")].into_iter().find(|n| l.contains(n.0)) {
+        return n.1.into();
+    }
+    let s = id.rsplit(['!', '\\', '/']).next().unwrap_or(id);
+    s.trim_end_matches(".exe").trim_end_matches(".EXE").chars().take(14).collect()
+}
+
 impl State {
     fn act(&mut self, c: Cmd) -> Result<()> {
         match c {
             Cmd::Shown(y) => {
                 self.shown = y;
                 if !y {
-                    // Nothing about music is needed until the next time.
                     ear::listen(self.hwnd, false);
-                    self.media = None;
-                    self.song = None;
-                    self.art_for.clear();
                 }
             }
             Cmd::Media(what, sec) => {
-                let Some(x) = self.media.as_ref().and_then(|m| m.GetCurrentSession().ok()) else { return Ok(()) };
+                // Whatever comes of it is shown as it is, not as it was hoped for.
+                self.song = None;
+                let x = self.session()?;
                 match what {
                     "toggle" => x.TryTogglePlayPauseAsync()?.join()?,
                     "next" => x.TrySkipNextAsync()?.join()?,
@@ -229,6 +303,28 @@ impl State {
                 (self.states, self.states_at) = (None, None);
             }
             Cmd::Close(w) => system::close(&w),
+            Cmd::Switch(w) => system::switch_to(w),
+            Cmd::Glance => {}
+            Cmd::Source(id) => self.pinned = Some(id),
+            Cmd::Hear(on) => self.hearing = on,
+            // Goes to its own thread.
+            Cmd::Call(_) => {}
+            Cmd::OpenFile(p) => unsafe {
+                windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(p), None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL);
+            },
+            Cmd::Thumbs(v) => {
+                let hwnd = self.hwnd;
+                std::thread::spawn(move || {
+                    unsafe {
+                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    }
+                    for p in v {
+                        if let Ok(x) = system::shown(&p, 128, false) {
+                            post(hwnd, Msg::Logo(format!("{}{p}", crate::files::FILE), x));
+                        }
+                    }
+                });
+            }
             Cmd::Town(name) => {
                 self.sky_at = Some(Instant::now());
                 let hwnd = self.hwnd;
@@ -267,6 +363,18 @@ impl State {
             self.notes = Some(n.clone());
             post(self.hwnd, Msg::Notes(n));
         }
+        let s = self.song().ok().flatten();
+        // The panel forgets the words with every new song, also with one that
+        // came and went while it was closed.
+        let key = s.as_ref().map(|s| format!("{}\n{}", s.title, s.artist)).unwrap_or_default();
+        if self.last != key {
+            self.last = key;
+            self.sung.clear();
+        }
+        if self.song.as_ref() != Some(&s) {
+            self.song = Some(s.clone());
+            post(self.hwnd, Msg::Song(s.clone()));
+        }
         if !self.shown {
             return;
         }
@@ -281,7 +389,15 @@ impl State {
         }
         if self.tab == Tab::Apps && old(self.states_at, 2) {
             self.states_at = Some(Instant::now());
-            post(self.hwnd, Msg::Programs(system::programs()));
+            let v = system::programs();
+            for p in v.iter().filter(|p| !p.exe.is_empty()) {
+                if self.logos.insert(p.exe.clone()) {
+                    if let Ok(x) = system::shown(&p.exe, 64, true) {
+                        post(self.hwnd, Msg::Logo(p.exe.clone(), x));
+                    }
+                }
+            }
+            post(self.hwnd, Msg::Programs(v));
         }
         if self.tab == Tab::Clock && old(self.sky_at, 30 * 60) {
             if let Some(t) = town() {
@@ -290,28 +406,62 @@ impl State {
                 std::thread::spawn(move || look_up(hwnd, &t));
             }
         }
-        if self.media.is_none() {
-            self.media = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|o| o.join()).inspect_err(|e| {
-                if !std::mem::replace(&mut self.told, true) {
-                    log(&format!("music: {e}"));
-                }
-            }).ok();
-        }
-        let s = self.song().ok().flatten();
-        if self.song.as_ref() != Some(&s) {
-            self.song = Some(s.clone());
-            post(self.hwnd, Msg::Song(s.clone()));
-        }
         if let Some(s) = s {
             self.sing(&s);
         }
-        ear::listen(self.hwnd, self.tab == Tab::Music && matches!(&self.song, Some(Some(s)) if s.playing));
+        ear::listen(self.hwnd, self.hearing || self.tab == Tab::Music && matches!(&self.song, Some(Some(s)) if s.playing));
         if let Ok(v) = unsafe { endpoint().and_then(|e| e.GetMasterVolumeLevelScalar()) } {
             if (v - self.volume).abs() > 0.004 {
                 self.volume = v;
                 post(self.hwnd, Msg::Volume(v));
             }
         }
+    }
+
+    /// The one of everything that plays whose music is shown.
+    fn session(&mut self) -> Result<GlobalSystemMediaTransportControlsSession> {
+        let m = self.media()?;
+        let all: Vec<_> = m.GetSessions()?.into_iter().collect();
+        let list: Vec<(String, bool)> = all.iter().map(|x| {
+            let plays = x.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()).is_ok_and(|s| {
+                // Between two songs it is "changing" for a moment.
+                s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing || s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Changing
+            });
+            (x.SourceAppUserModelId().map(|s| s.to_string_lossy()).unwrap_or_default(), plays)
+        }).collect();
+        let current = m.GetCurrentSession().and_then(|x| x.SourceAppUserModelId()).map(|s| s.to_string_lossy()).unwrap_or_default();
+        let plays: HashSet<String> = list.iter().filter(|s| s.1 && is_music(&s.0)).map(|s| s.0.clone()).collect();
+        // Music that starts again comes back by itself.
+        if plays.iter().any(|p| !self.played.contains(p)) {
+            self.pinned = None;
+        }
+        self.played = plays;
+        let i = pick(&list, &current, self.pinned.as_deref());
+        let told = (list.iter().map(|s| (s.0.clone(), source_name(&s.0))).collect::<Vec<_>>(), i.unwrap_or(0));
+        if told != self.sources {
+            for (id, _) in &told.0 {
+                if self.logos.insert(id.clone()) {
+                    if let Ok(x) = system::icon(id) {
+                        post(self.hwnd, Msg::Logo(id.clone(), x));
+                    }
+                }
+            }
+            self.sources = told.clone();
+            post(self.hwnd, Msg::Sources(told.0, told.1));
+        }
+        i.and_then(|i| all.into_iter().nth(i)).map_or_else(|| m.GetCurrentSession(), Ok)
+    }
+    /// Stays, also while the panel is closed: its buttons are in the pop-up too.
+    fn media(&mut self) -> Result<GlobalSystemMediaTransportControlsSessionManager> {
+        if self.media.is_none() {
+            let m = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|o| o.join()).inspect_err(|e| {
+                if !std::mem::replace(&mut self.told, true) {
+                    log(&format!("music: {e}"));
+                }
+            })?;
+            self.media = Some(m);
+        }
+        self.media.clone().ok_or_else(|| windows::Win32::Foundation::E_FAIL.into())
     }
 
     /// Asks once for the words of each song.
@@ -459,8 +609,7 @@ impl State {
     }
 
     fn song(&mut self) -> Result<Option<Song>> {
-        let Some(m) = &self.media else { return Ok(None) };
-        let x = m.GetCurrentSession()?;
+        let x = self.session()?;
         let p = x.TryGetMediaPropertiesAsync()?.join()?;
         let (title, artist) = (p.Title()?.to_string_lossy(), p.Artist()?.to_string_lossy());
         if title.is_empty() {
@@ -528,7 +677,7 @@ pub fn local_ms() -> i64 {
 
 /// How this person's Windows writes times and begins the week.
 pub struct Local {
-    h24: bool,
+    pub h24: bool,
     /// 0 is Monday.
     pub first_day: i64,
 }
@@ -582,5 +731,34 @@ fn look_up(hwnd: isize, t: &Town) {
             }
             post(hwnd, Msg::Sky(Sky::Ask("Could not reach the weather service. Check the internet.")));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_pulled_knob_does_not_lag() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for n in [2, 4, 5, 6, 8] {
+            tx.send(n).unwrap();
+        }
+        assert_eq!(newest(0, &rx, |a, b| a % 2 == 0 && b % 2 == 0), [4, 5, 8]);
+    }
+    #[test]
+    fn a_video_does_not_push_the_music_away() {
+        let v = |s: &[(&str, bool)]| s.iter().map(|s| (s.0.to_string(), s.1)).collect::<Vec<_>>();
+        let (sp, edge) = ("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "MSEdge");
+        let both = v(&[(edge, true), (sp, false)]);
+        assert_eq!(pick(&both, edge, None), Some(1));
+        assert_eq!(pick(&both, edge, Some(edge)), Some(0));
+        // What was chosen is closed again.
+        assert_eq!(pick(&v(&[(sp, false)]), sp, Some(edge)), Some(0));
+        // Two music apps: the one that plays.
+        assert_eq!(pick(&v(&[(sp, false), ("music.youtube.com-1!App", true)]), sp, None), Some(1));
+        // No music app at all.
+        assert_eq!(pick(&v(&[("Brave", false), (edge, true)]), edge, None), Some(1));
+        assert_eq!(pick(&[], "", None), None);
+        assert_eq!((source_name(sp), source_name(edge), source_name("C:\\x\\mpv.exe")), ("Spotify".into(), "Edge".into(), "mpv".into()));
     }
 }

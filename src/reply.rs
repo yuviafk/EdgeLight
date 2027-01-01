@@ -6,12 +6,11 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
+use crate::hand::{kind, Hand, BOXES};
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::Win32::System::Threading::*;
-use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -37,7 +36,7 @@ pub fn send(hwnd: isize, app: &str, aumid: &str, who: &str, text: &str) -> (bool
     let key = find_chat(app, aumid, who);
     // Again: something else may have been copied in the meantime.
     let copied = copy(hwnd, text);
-    let typed = copied && key.is_some_and(in_front) && box_now().is_some_and(|b| !b.search);
+    let typed = copied && key.is_some_and(|k| in_front(k) && at_box(false, who));
     if typed {
         chord(VK_V);
         nap(150);
@@ -68,16 +67,29 @@ fn find_chat(app: &str, aumid: &str, who: &str) -> Option<&'static str> {
         }
         nap(120);
     }
-    nap(500);
+    nap(400);
     // Nothing is typed until the search box is seen to be the active one: in
     // a chat's own box, the name and Enter would be sent as a message.
-    let searching = || in_front(key) && box_now().is_some_and(|b| b.search);
+    let searching = || in_front(key) && at_box(true, who);
     if !in_front(key) {
         return None;
     }
-    chord(find);
-    if !wait_for(3000, searching) {
-        crate::log(&format!("chat in {app}: no search box seen, only opened the app"));
+    // Apps made like websites only name their parts after the first question.
+    // Where the box is always there, the keys are not needed.
+    let found = wait_for(600, searching) || {
+        chord(find);
+        nap(250);
+        // A laptop with little memory needs its time. Discord would close its
+        // box again on a second press.
+        wait_for(3500, searching) || {
+            if key != "discord" && in_front(key) {
+                chord(find);
+            }
+            wait_for(4500, searching)
+        }
+    };
+    if !found {
+        crate::log(&format!("chat in {app}: no search box seen, only opened the app; {}", boxes()));
         return None;
     }
     type_text(&chat_name(who));
@@ -86,8 +98,8 @@ fn find_chat(app: &str, aumid: &str, who: &str) -> Option<&'static str> {
         return None;
     }
     tap(VK_RETURN);
-    let there = wait_for(2500, || in_front(key) && box_now().is_some_and(|b| !b.search));
-    crate::log(&format!("chat in {app}: {}", if there { "opened" } else { "searched, but no message box seen" }));
+    let there = wait_for(5000, || in_front(key) && at_box(false, who));
+    crate::log(&format!("chat in {app}: {}", if there { "opened" } else { "searched, but the message box is not theirs or not there" }));
     there.then_some(key)
 }
 
@@ -102,22 +114,45 @@ fn wait_for(ms: u64, f: impl Fn() -> bool) -> bool {
     true
 }
 
-struct TextBox {
-    search: bool,
-}
-/// The text box that has the keyboard now, asked the way screen readers do.
-fn box_now() -> Option<TextBox> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()?;
-        let e = u.GetFocusedElement().ok()?;
-        let kind = e.CurrentControlType().ok()?;
-        if ![UIA_EditControlTypeId, UIA_ComboBoxControlTypeId].contains(&kind) {
-            return None;
+/// Puts the keyboard into the search box, or into the box for messages to
+/// this person. False when there is no such box now.
+fn at_box(search: bool, who: &str) -> bool {
+    // Discord has other search boxes too, such as the one for friends.
+    let fits = |label: &str| if !search { is_message(label, who) } else if in_front("discord") { is_switcher(label) } else { is_search(label) };
+    let look = || {
+        let h = Hand::new()?;
+        let now = h.focus()?;
+        let may = |k| !search || BOXES[..2].contains(&k);
+        if may(kind(&now)) && unsafe { [now.CurrentName(), now.CurrentHelpText(), now.CurrentAutomationId()] }.into_iter().flatten().any(|s| fits(&s.to_string())) {
+            return Ok(true);
         }
-        let s = [e.CurrentName(), e.CurrentHelpText(), e.CurrentAutomationId()].map(|s| s.map(|s| s.to_string()).unwrap_or_default());
-        Some(TextBox { search: is_search(&s.join(" ")) })
+        // Often it is there, but the app waits for a click before it uses it.
+        let w = unsafe { GetForegroundWindow() }.0 as isize;
+        let Some((_, e)) = h.all(w, BOXES)?.into_iter().find(|(name, e)| fits(name) && may(kind(e))) else { return Ok(false) };
+        unsafe { e.SetFocus()? };
+        nap(120);
+        Ok::<_, windows::core::Error>(unsafe { h.focus()?.CurrentName()? }.to_string() == unsafe { e.CurrentName()? }.to_string())
+    };
+    look().unwrap_or(false)
+}
+/// "Message @Riya". In a chat with somebody else the words must not land.
+fn is_message(label: &str, who: &str) -> bool {
+    let (l, who) = (label.to_lowercase(), chat_name(who).to_lowercase());
+    if let Some(to) = l.strip_prefix("message ") {
+        return !who.is_empty() && to.trim_start_matches(['@', '#']).trim() == who;
     }
+    // WhatsApp names nobody, or the person at the end.
+    l == "type a message" || l.strip_prefix("type a message to ").or(l.strip_prefix("type to ")).is_some_and(|t| t.trim_end_matches('.') == who)
+}
+/// For the log: the kinds of the boxes in front, and the first word of each name.
+fn boxes() -> String {
+    let w = unsafe { GetForegroundWindow() }.0 as isize;
+    let v = Hand::new().and_then(|h| h.all(w, BOXES));
+    v.map_or_else(|e| e.to_string(), |v| format!("boxes: {:?}", v.iter().take(8).map(|(n, e)| (kind(e).0, n.split(' ').next().unwrap_or_default().to_string())).collect::<Vec<_>>()))
+}
+fn is_switcher(label: &str) -> bool {
+    let l = label.to_lowercase();
+    l.contains("quick switcher") || l.contains("where would you like")
 }
 fn is_search(label: &str) -> bool {
     let l = label.to_lowercase();
@@ -241,6 +276,7 @@ fn place(hwnd: isize, all: &[(u32, &[u8])]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Com::*;
     #[test]
     fn finds_the_chat() {
         assert_eq!(chat_name("Riya"), "Riya");
@@ -255,6 +291,16 @@ mod tests {
         for s in ["Message @Riya", "Message #search-help", "Type a message", "Type to Search Party", "", "Username"] {
             assert!(!is_search(s), "{s}");
         }
+    }
+    #[test]
+    fn words_only_go_to_the_right_person() {
+        for s in ["Message @Riya", "message @riya", "Type a message", "Type a message to Riya"] {
+            assert!(is_message(s, "Riya"), "{s}");
+        }
+        for s in ["Message @Riyansh", "Message #riyas-room", "Search", "", "Type to Kabir"] {
+            assert!(!is_message(s, "Riya"), "{s}");
+        }
+        assert!(!is_message("Message ", ""));
     }
     #[test]
     fn knows_a_channel_from_a_person() {

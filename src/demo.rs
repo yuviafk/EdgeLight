@@ -5,7 +5,19 @@ use std::time::Duration;
 use crate::worker::*;
 use crate::{log, post};
 
-pub fn dump(g: &crate::gfx::Gfx) {
+pub fn drawn(g: &crate::gfx::Gfx, ms: f32) {
+    use std::cell::Cell;
+    thread_local!(static T: Cell<(u32, f32, Option<std::time::Instant>)> = const { Cell::new((0, 0., None)) });
+    let (n, sum, t) = T.get();
+    T.set((n + 1, sum + ms, t.or(Some(std::time::Instant::now()))));
+    if n == 99 {
+        let all = t.map_or(0., |t| t.elapsed().as_secs_f32());
+        log(&format!("drawing takes {:.1} ms, {:.0} pictures a second", (sum + ms) / 100., 99. / all));
+        T.set((0, 0., None));
+    }
+    dump(g);
+}
+fn dump(g: &crate::gfx::Gfx) {
     if let Ok(p) = std::env::var("EL_DUMP") {
         let mut b = (g.w as u32).to_le_bytes().to_vec();
         b.extend((g.h as u32).to_le_bytes());
@@ -37,11 +49,26 @@ pub fn run(hwnd: isize, rx: &Receiver<Cmd>) {
             post(hwnd, Msg::Photo("photo 4".into(), b));
         }
         std::thread::sleep(Duration::from_millis(400));
-        post(hwnd, Msg::Song(Some(Song { title: "Still Water".into(), artist: "Evening Tape".into(), len: 214., at: 91., playing: true })));
+        post(hwnd, Msg::Song(Some(Song { title: std::env::var("EL_TITLE").unwrap_or("Still Water".into()), artist: "Evening Tape".into(), len: 214., at: 91., playing: true })));
         post(hwnd, Msg::Volume(0.62));
         post(hwnd, Msg::Lyrics("Still Water".into(), crate::net::lyrics("Still Water", "Evening Tape", 214.)));
-        let p = |n: &str, mb, w: usize| crate::system::Proc { name: n.into(), mb, windows: vec![1; w] };
+        let p = |n: &str, mb, w: usize| crate::system::Proc { name: n.into(), mb, windows: vec![1; w], title: match n { "Chrome" => "Design references - Chrome", "Discord" => "Vintage House - Discord", "Spotify" => "Afterglow – Mira Vale", "VS Code" => "EdgeLight - VS Code", _ => "" }.into(), exe: String::new() };
         post(hwnd, Msg::Programs(vec![p("Chrome", 2310, 2), p("Discord", 640, 1), p("Edge", 512, 1), p("VS Code", 498, 1), p("Windows Security", 241, 0), p("Spotify", 230, 1), p("Windows desktop", 180, 0), p("WhatsApp", 176, 1), p("Windows Search", 90, 0), p("Edge light", 9, 0), p("Notepad", 8, 1)]));
+        if let Ok(c) = std::env::var("EL_CALL") {
+            use crate::discord::{Call, Person};
+            let (people, others) = if c == "plain" { (vec![], 0) } else { ([("Nova", true, true, false), ("Aarav", false, false, false), ("Riya", true, false, false), ("Kabir", false, false, false), ("Isha", true, false, false), ("Arjun", true, true, false), ("M O O N ✨", false, false, false), ("mira", false, false, true)].map(|(n, mute, deaf, you)| Person { name: n.into(), mute, deaf, you }).to_vec(), 0) };
+            post(hwnd, Msg::Call(Some(Call { server: "Vintage House".into(), channel: "Lounge".into(), since: now_ms() - 1_697_941_000, people, others, mute: c == "plain", deaf: c == "plain", vol: 0.72, leave: true })));
+        }
+        post(hwnd, Msg::Sources(vec![("Spotify".into(), "Spotify".into()), ("MSEdge".into(), "Edge".into())], 0));
+        if let Some(p) = std::env::var("EL_FACE").ok().and_then(|p| std::fs::read(p).ok()) {
+            post(hwnd, Msg::Photo("pal Nova".into(), p));
+        }
+        if std::env::var("EL_JOIN").is_ok() {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(9));
+                post(hwnd, Msg::Moved { joined: vec!["Nova".into()], left: vec!["Aarav".into()], channel: "Lounge".into() });
+            });
+        }
         post(hwnd, Msg::States(crate::system::States { on: [Some(true), Some(false), Some(false), Some(true), Some(false), Some(true)], bright: Some(0.7) }));
         if let Some(b) = std::env::var("EL_ART").ok().and_then(|p| std::fs::read(p).ok()) {
             crate::worker::picture(hwnd, b.clone());
@@ -73,7 +100,12 @@ pub fn run(hwnd: isize, rx: &Receiver<Cmd>) {
             Cmd::Media(s, t) => format!("media {s} {t:.0}"),
             Cmd::Dismiss(i) => format!("dismiss {i}"),
             Cmd::Clear => "clear".into(),
-            Cmd::Look(_) => continue,
+            Cmd::Look(_) | Cmd::Glance | Cmd::Hear(_) => continue,
+            Cmd::Source(s) => format!("source {s}"),
+            Cmd::Switch(w) => format!("switch {w}"),
+            Cmd::Call(d) => format!("call {d:?}"),
+            Cmd::Thumbs(v) => format!("thumbs {}", v.len()),
+            Cmd::OpenFile(p) => format!("file {p}"),
             Cmd::Bright(v) => format!("bright {v:.2}"),
             Cmd::Press(c, on) => format!("press {c:?} was {on}"),
             Cmd::Close(w) => format!("close {}", w.len()),

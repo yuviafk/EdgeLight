@@ -41,6 +41,11 @@ impl C {
     pub fn a(self, a: f32) -> C {
         C(self.0, self.1, self.2, self.3 * a)
     }
+    /// On the way to another colour, `k` from 0 to 1.
+    pub fn mix(self, o: C, k: f32) -> C {
+        let f = |a: f32, b: f32| a + (b - a) * k;
+        C(f(self.0, o.0), f(self.1, o.1), f(self.2, o.2), f(self.3, o.3))
+    }
 }
 
 /// The dark of the panel, and of what stands on coloured buttons.
@@ -67,14 +72,18 @@ pub struct Gfx {
     bits: *mut u8,
     pub w: i32,
     pub h: i32,
-    rt: ID2D1DCRenderTarget,
+    /// The window's own picture, and where drawing goes right now.
+    main: ID2D1DCRenderTarget,
+    rt: ID2D1RenderTarget,
     f: ID2D1Factory,
     dw: IDWriteFactory,
     fonts: HashMap<(u32, bool, Al, bool), IDWriteTextFormat>,
     icons: HashMap<usize, ID2D1PathGeometry>,
     pics: HashMap<String, ID2D1Bitmap>,
     pub fade: f32,
-    scale: f32,
+    pub scale: f32,
+    /// Backgrounds that are drawn once and used until something about them changes.
+    kept: Option<(Vec<i32>, ID2D1Bitmap)>,
     /// On a light panel all that is white elsewhere is dark.
     pub light: bool,
 }
@@ -91,7 +100,7 @@ impl Gfx {
                 ..Default::default()
             })?;
             let dw = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            Ok(Self { dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), bits: std::ptr::null_mut(), w: 0, h: 0, rt, f, dw, fonts: HashMap::new(), icons: HashMap::new(), pics: HashMap::new(), fade: 1., scale: 1., light: false })
+            Ok(Self { dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), bits: std::ptr::null_mut(), w: 0, h: 0, rt: rt.cast()?, main: rt, f, dw, fonts: HashMap::new(), icons: HashMap::new(), pics: HashMap::new(), fade: 1., scale: 1., kept: None, light: false })
         }
     }
 
@@ -114,7 +123,7 @@ impl Gfx {
 
     pub fn begin(&mut self, scale: f32) -> Result<()> {
         unsafe {
-            self.rt.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.w, bottom: self.h })?;
+            self.main.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.w, bottom: self.h })?;
             self.rt.BeginDraw();
             self.rt.Clear(None);
             self.rt.SetTransform(&Matrix3x2 { M11: scale, M12: 0., M21: 0., M22: scale, M31: 0., M32: 0. });
@@ -125,9 +134,9 @@ impl Gfx {
         Ok(())
     }
 
-    /// Moves all that is drawn next to the right.
-    pub fn shift(&self, x: f32) {
-        unsafe { self.rt.SetTransform(&Matrix3x2 { M11: self.scale, M12: 0., M21: 0., M22: self.scale, M31: x * self.scale, M32: 0. }) };
+    /// Moves all that is drawn next to the right and down.
+    pub fn shift(&self, x: f32, y: f32) {
+        unsafe { self.rt.SetTransform(&Matrix3x2 { M11: self.scale, M12: 0., M21: 0., M22: self.scale, M31: x * self.scale, M32: y * self.scale }) };
     }
 
     /// Puts the finished picture on the screen. Where it is empty, the mouse
@@ -148,14 +157,103 @@ impl Gfx {
         unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize) }.to_vec()
     }
 
-    fn brush(&self, c: C) -> Result<ID2D1SolidColorBrush> {
+    /// The colour as this panel needs it.
+    fn seen(&self, c: C) -> C {
         let white = (c.0, c.1, c.2) == (C::WHITE.0, C::WHITE.1, C::WHITE.2);
         let c = if self.light && white { C(0.055, 0.096, 0.16, (c.3 * 1.15).min(1.)) } else { c };
         // What is dark on a coloured button is white there.
         let c = if self.light && (c.0, c.1, c.2) == (INK.0, INK.1, INK.2) { C(1., 1., 1., c.3) } else { c };
-        unsafe { self.rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: c.3 * self.fade }, None) }
+        c.a(self.fade)
     }
-
+    fn brush(&self, c: C) -> Result<ID2D1SolidColorBrush> {
+        let c = self.seen(c);
+        unsafe { self.rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: c.3 }, None) }
+    }
+    fn stops(&self, v: &[(f32, C)]) -> Result<ID2D1GradientStopCollection> {
+        let v: Vec<_> = v.iter().map(|(at, c)| D2D1_GRADIENT_STOP { position: *at, color: D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: 1. } }).collect();
+        unsafe { self.rt.CreateGradientStopCollection(&v, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) }
+    }
+    /// A shape in solid colours that run from one point to another.
+    pub fn shape_run(&self, pts: &[(f32, f32)], a: (f32, f32), b: (f32, f32), v: &[(f32, C)], k: f32) {
+        let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: a.0, Y: a.1 }, endPoint: Vector2 { X: b.0, Y: b.1 } };
+        let m = D2D1_BRUSH_PROPERTIES { opacity: self.fade * k, transform: Matrix3x2 { M11: 1., M12: 0., M21: 0., M22: 1., M31: 0., M32: 0. } };
+        let Ok(g) = self.geometry(pts, true) else { return };
+        unsafe {
+            if let Ok(b) = self.stops(v).and_then(|s| self.rt.CreateLinearGradientBrush(&p, Some(&m), &s)) {
+                self.rt.FillGeometry(&g, &b, None);
+            }
+        }
+    }
+    /// A small picture of one colour that is there more or less, by place.
+    /// The brushes made of it can be drawn with like any colour.
+    fn veil(&mut self, kind: &str, c: C, at: R, f: impl Fn(f32, f32) -> f32) -> Option<ID2D1BitmapBrush> {
+        let c = self.seen(c);
+        let b = [c.2, c.1, c.0].map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+        let name = format!("veil {kind} {b:?}");
+        if !self.has(&name) {
+            // Colours on their way to another leave many behind.
+            if self.pics.keys().filter(|k| k.starts_with("veil ")).count() > 24 {
+                self.retain(|k| !k.starts_with("veil "));
+            }
+            const N: u32 = 64;
+            let px = (0..N * N).flat_map(|i| {
+                let a = f(((i % N) as f32 + 0.5) / N as f32, ((i / N) as f32 + 0.5) / N as f32).clamp(0., 1.);
+                let [x, y, z] = b.map(|v| (f32::from(v) * a).round() as u8);
+                [x, y, z, (a * 255.).round() as u8]
+            }).collect();
+            self.keep(&name, &Pix { w: N, h: N, px });
+        }
+        let p = self.pics.get(&name)?;
+        let bp = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
+        let m = D2D1_BRUSH_PROPERTIES { opacity: c.3, transform: Matrix3x2 { M11: at.w / 64., M12: 0., M21: 0., M22: at.h / 64., M31: at.x, M32: at.y } };
+        unsafe { self.rt.CreateBitmapBrush(p, Some(&bp), Some(&m)).ok() }
+    }
+    /// A soft round light, strongest in the middle.
+    pub fn glow(&mut self, x: f32, y: f32, rad: f32, c: C) {
+        if c.3 <= 0. {
+            return;
+        }
+        let q = r(x - rad, y - rad, rad * 2., rad * 2.);
+        let soft = |x: f32, y: f32| { let d = ((x - 0.5).hypot(y - 0.5) * 2.).min(1.); (1. - d * d).powi(2) };
+        if let Some(b) = self.veil("glow", c, q, soft) {
+            unsafe { self.rt.FillRectangle(&q.d2d(), &b) };
+        }
+    }
+    /// Draws something once and keeps it for as long as `key` stays the same.
+    /// With no key it is drawn as always.
+    pub fn once(&mut self, key: Option<Vec<i32>>, f: impl FnOnce(&mut Self)) {
+        let Some(key) = key else {
+            self.kept = None;
+            return f(self);
+        };
+        unsafe {
+            if self.kept.as_ref().is_none_or(|k| k.0 != key) {
+                self.kept = None;
+                let Ok(t) = self.rt.CreateCompatibleRenderTarget(None, Some(&D2D_SIZE_U { width: self.w as u32, height: self.h as u32 }), None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE) else { return f(self) };
+                let Ok(to) = t.cast::<ID2D1RenderTarget>() else { return f(self) };
+                let mut m = Matrix3x2::default();
+                self.rt.GetTransform(&mut m);
+                let was = std::mem::replace(&mut self.rt, to);
+                self.rt.SetDpi(96., 96.);
+                self.rt.BeginDraw();
+                self.rt.Clear(None);
+                self.rt.SetTransform(&m);
+                f(self);
+                let done = self.rt.EndDraw(None, None);
+                self.rt = was;
+                if let Ok(b) = done.and_then(|()| t.GetBitmap()) {
+                    self.kept = Some((key, b));
+                }
+            }
+            if let Some((_, b)) = &self.kept {
+                let mut m = Matrix3x2::default();
+                self.rt.GetTransform(&mut m);
+                self.rt.SetTransform(&Matrix3x2 { M11: 1., M12: 0., M21: 0., M22: 1., M31: 0., M32: 0. });
+                self.rt.DrawBitmap(b, None, self.fade, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+                self.rt.SetTransform(&m);
+            }
+        }
+    }
     pub fn fill(&self, q: R, rad: f32, c: C) {
         if let Ok(b) = self.brush(c) {
             unsafe { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2d(), radiusX: rad, radiusY: rad }, &b) };
@@ -199,28 +297,84 @@ impl Gfx {
         }
     }
 
+    /// A closed line of short pieces.
+    pub fn dashes(&self, pts: &[(f32, f32)], c: C) {
+        let p = D2D1_STROKE_STYLE_PROPERTIES { dashStyle: D2D1_DASH_STYLE_CUSTOM, miterLimit: 10., ..Default::default() };
+        if let (Ok(g), Ok(b)) = (self.geometry(pts, true), self.brush(c)) {
+            unsafe { self.rt.DrawGeometry(&g, &b, 1., self.f.CreateStrokeStyle(&p, Some(&[4., 3.])).ok().as_ref()) };
+        }
+    }
+
     pub fn shape(&self, pts: &[(f32, f32)], c: C) {
         if let (Ok(g), Ok(b)) = (self.geometry(pts, true), self.brush(c)) {
             unsafe { self.rt.FillGeometry(&g, &b, None) };
         }
     }
 
-    /// The panel: what is behind it, blurred and seen through a dark tint.
-    pub fn glass(&self, pts: &[(f32, f32)], at: R, tint: C) {
+    /// The panel: the glass made by `frost`, a little of an app's colour, and
+    /// a grain that hides the steps between its shades.
+    pub fn glass(&mut self, pts: &[(f32, f32)], at: R, base: C, own: Option<C>) {
+        if !self.has("grain") {
+            self.keep("grain", &grain());
+        }
         let Ok(g) = self.geometry(pts, true) else { return };
-        unsafe {
-            if let Some(p) = self.pics.get("glass") {
-                let s = p.GetSize();
-                let bp = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
-                let m = D2D1_BRUSH_PROPERTIES { opacity: 1., transform: Matrix3x2 { M11: at.w / s.width, M12: 0., M21: 0., M22: at.h / s.height, M31: at.x, M32: at.y } };
-                if let Ok(b) = self.rt.CreateBitmapBrush(p, Some(&bp), Some(&m)) {
+        let fill = |name: &str, kx: f32, ky: f32, x: f32, y: f32, mode| {
+            let Some(p) = self.pics.get(name) else { return false };
+            let bp = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: mode, extendModeY: mode, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
+            let (s, m) = (unsafe { p.GetSize() }, Matrix3x2 { M11: kx, M12: 0., M21: 0., M22: ky, M31: x, M32: y });
+            let m = if kx > 0. && ky > 0. { m } else { Matrix3x2 { M11: at.w / s.width, M22: at.h / s.height, ..m } };
+            unsafe {
+                if let Ok(b) = self.rt.CreateBitmapBrush(p, Some(&bp), Some(&D2D1_BRUSH_PROPERTIES { opacity: self.fade, transform: m })) {
                     self.rt.FillGeometry(&g, &b, None);
                 }
             }
-            if let Ok(b) = self.brush(tint) {
-                self.rt.FillGeometry(&g, &b, None);
-            }
+            true
+        };
+        if !fill("glass", 0., 0., at.x, at.y, D2D1_EXTEND_MODE_CLAMP) {
+            self.shape(pts, base.a(0.98));
         }
+        if let Some(c) = own {
+            self.shape(pts, c);
+        }
+        let k = 1. / self.scale;
+        fill("grain", k, k, 0., 0., D2D1_EXTEND_MODE_WRAP);
+    }
+    /// Light on the edge of the glass: bright where it comes from, up on the
+    /// left, and nearly gone on the other side.
+    pub fn rim(&mut self, pts: &[(f32, f32)], at: R, c: C) {
+        let Some(b) = self.veil("rim", c, at, |x, y| (1. - (x * 0.45 + y * 0.72)).max(0.).powf(1.3) * 0.5 + 0.5) else { return };
+        let Ok(g) = self.geometry(pts, false) else { return };
+        unsafe {
+            b.SetOpacity(c.3 * self.fade * 0.2);
+            self.rt.DrawGeometry(&g, &b, 3.4, self.round().as_ref());
+            b.SetOpacity(c.3 * self.fade);
+            self.rt.DrawGeometry(&g, &b, 1., self.round().as_ref());
+        }
+    }
+    /// A wide, soft shadow around a rounded box. It is worked out small and
+    /// stretched, which a shadow does not mind.
+    pub fn shade(&mut self, q: R, rad: f32, k: f32) {
+        const OUT: f32 = 30.;
+        const STEP: f32 = 4.;
+        let (w, h) = (((q.w + OUT * 2.) / STEP).ceil() as u32, ((q.h + OUT * 2.) / STEP).ceil() as u32);
+        let name = format!("shade {w} {h} {rad}");
+        if !self.has(&name) {
+            if self.pics.keys().filter(|k| k.starts_with("shade ")).count() > 12 {
+                self.retain(|k| !k.starts_with("shade "));
+            }
+            let (hw, hh) = (w as f32 * STEP / 2. - OUT, h as f32 * STEP / 2. - OUT);
+            let px = (0..w * h).flat_map(|i| {
+                let (x, y) = (((i % w) as f32 + 0.5) * STEP - OUT - hw, ((i / w) as f32 + 0.5) * STEP - OUT - hh);
+                let (dx, dy) = (x.abs() - hw + rad, y.abs() - hh + rad);
+                let d = dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - rad;
+                let a = (1. - (d + 4.) / OUT).clamp(0., 1.).powi(3) * 0.42;
+                [0, 0, 0, (a * 255.).round() as u8]
+            }).collect();
+            self.keep(&name, &Pix { w, h, px });
+        }
+        let Some(p) = self.pics.get(&name) else { return };
+        let to = r(q.x - OUT, q.y - OUT + 5., w as f32 * STEP, h as f32 * STEP);
+        unsafe { self.rt.DrawBitmap(p, Some(&to.d2d()), self.fade * k, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -231,6 +385,12 @@ impl Gfx {
     }
     pub fn forget(&mut self, name: &str) {
         self.pics.remove(name);
+    }
+    /// Gives a kept picture another name.
+    pub fn rename(&mut self, from: &str, to: &str) {
+        if let Some(p) = self.pics.remove(from) {
+            self.pics.insert(to.into(), p);
+        }
     }
     pub fn keep(&mut self, name: &str, p: &Pix) {
         let bp = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96., dpiY: 96. };
@@ -256,6 +416,10 @@ impl Gfx {
 
     /// A kept picture as a round label, turned by some degrees.
     pub fn label(&self, name: &str, cx: f32, cy: f32, rad: f32, deg: f32) -> bool {
+        self.disc(name, cx, cy, rad, deg, 1.)
+    }
+    /// The same, only partly there.
+    pub fn disc(&self, name: &str, cx: f32, cy: f32, rad: f32, deg: f32, k0: f32) -> bool {
         let Some(p) = self.pics.get(name) else { return false };
         unsafe {
             let s = p.GetSize();
@@ -264,7 +428,7 @@ impl Gfx {
             let (a, b) = (k * cs, k * sn);
             let (w, h) = (s.width / 2., s.height / 2.);
             let bp = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
-            let m = D2D1_BRUSH_PROPERTIES { opacity: self.fade, transform: Matrix3x2 { M11: a, M12: b, M21: -b, M22: a, M31: cx - w * a + h * b, M32: cy - w * b - h * a } };
+            let m = D2D1_BRUSH_PROPERTIES { opacity: self.fade * k0, transform: Matrix3x2 { M11: a, M12: b, M21: -b, M22: a, M31: cx - w * a + h * b, M32: cy - w * b - h * a } };
             if let Ok(b) = self.rt.CreateBitmapBrush(p, Some(&bp), Some(&m)) {
                 self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(cx - rad, cy - rad, rad * 2., rad * 2.).d2d(), radiusX: rad, radiusY: rad }, &b);
             }
@@ -323,16 +487,30 @@ impl Gfx {
     }
     #[allow(clippy::too_many_arguments)]
     fn write(&mut self, s: &str, q: R, size: f32, bold: bool, al: Al, c: C, wrap: bool) {
+        let s = short(s);
         let (Ok(f), Ok(b)) = (self.font(size, bold, al, wrap), self.brush(c)) else { return };
         let t: Vec<u16> = if wrap { s.encode_utf16().collect() } else { s.replace(['\n', '\r'], " ").encode_utf16().collect() };
         unsafe { self.rt.DrawText(&t, &f, &q.d2d(), &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL) };
     }
-    pub fn wrap(&mut self, s: &str, q: R, size: f32, bold: bool, c: C) {
-        self.write(s, q, size, bold, Al::Left, c, true);
+    /// Wrapped words. Those near the top and bottom of `view` are fainter, by
+    /// how far the soft edges there reach.
+    pub fn verse(&mut self, s: &str, q: R, size: f32, bold: bool, c: C, view: R, soft: (f32, f32)) {
+        let mid = q.y + q.h / 2. - view.y;
+        let k = |d: f32, soft: f32| if soft > 0. { (d / soft).clamp(0., 1.) } else { 1. };
+        let k = k(mid, soft.0).min(k(view.h - mid, soft.1));
+        self.write(s, q, size, bold, Al::Left, c.a(k * k * (3. - 2. * k)), true);
+    }
+    /// How wide words are on one line.
+    pub fn across(&mut self, s: &str, size: f32) -> f32 {
+        self.metrics(s, size, false, 4000.).widthIncludingTrailingWhitespace
     }
     /// How high the words are when they wrap.
-    pub fn measure(&mut self, s: &str, size: f32, wide: f32) -> f32 {
-        let Ok(f) = self.font(size, false, Al::Left, true) else { return 0. };
+    pub fn measure(&mut self, s: &str, size: f32, bold: bool, wide: f32) -> f32 {
+        self.metrics(s, size, bold, wide).height
+    }
+    fn metrics(&mut self, s: &str, size: f32, bold: bool, wide: f32) -> DWRITE_TEXT_METRICS {
+        let s = short(s);
+        let Ok(f) = self.font(size, bold, Al::Left, true) else { return DWRITE_TEXT_METRICS::default() };
         let t: Vec<u16> = s.encode_utf16().collect();
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe {
@@ -340,7 +518,7 @@ impl Gfx {
                 let _ = l.GetMetrics(&mut m);
             }
         }
-        m.height
+        m
     }
 
     /// A 24 px icon at any size; outlined, or filled when `solid`.
@@ -371,6 +549,10 @@ impl Gfx {
 
 const BOOL_FALSE: windows::core::BOOL = windows::core::BOOL(0);
 
+/// No more than can ever be seen: text can come from anywhere, in any length.
+fn short(s: &str) -> &str {
+    s.char_indices().nth(1500).map_or(s, |(i, _)| &s[..i])
+}
 /// The part of SVG path data the icons use.
 fn svg(f: &ID2D1Factory, d: &str) -> Result<ID2D1PathGeometry> {
     let (mut cmd, mut nums) = (' ', Vec::<f32>::new());
@@ -572,20 +754,57 @@ pub fn png(b: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-// Apply the highlight once to the small, opaque BGRA capture, before upload.
-pub fn frost(p: &mut Pix, light: bool) {
-    blur(p, 5);
-    let width = p.w.max(1) as usize;
-    let height = p.h.max(1) as f32;
+/// What the glass is made of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glass {
+    pub base: C,
+    /// How much of `base` lies over what is behind: 1 lets nothing through.
+    pub cover: f32,
+    /// How strong the colours behind come through.
+    pub vivid: f32,
+    /// How much light falls on it from above.
+    pub sheen: f32,
+    /// Two lights inside it, from the top left and the bottom right.
+    pub lights: Option<(C, C)>,
+    pub blur: i32,
+}
+/// Turns what is behind into glass, once, so drawing it is a single picture.
+pub fn frost(p: &mut Pix, m: &Glass, light: bool) {
+    blur(p, m.blur);
+    let (w, h) = (p.w.max(1) as usize, p.h.max(1) as f32);
     for (i, px) in p.px.chunks_exact_mut(4).enumerate() {
-        let x = (i % width) as f32 / width as f32;
-        let y = (i / width) as f32 / height;
-        let glow = (1. - 0.48 * x - 0.92 * y).max(0.).powi(2);
-        let wash = (if light { 0.12 } else { 0.08 }) + 0.38 * glow;
-        for (v, tint) in px[..3].iter_mut().zip([255_f32, 224., 187.]) {
-            *v = (f32::from(*v) * (1. - wash) + tint * wash).round() as u8;
+        let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h);
+        let c = C(f32::from(px[2]) / 255., f32::from(px[1]) / 255., f32::from(px[0]) / 255., 1.);
+        let l = 0.3 * c.0 + 0.59 * c.1 + 0.11 * c.2;
+        let grey = C(l, l, l, 1.);
+        // Bright places behind are held back, so words stay readable on them.
+        let k = if light { 1. } else { 1. - 0.42 * l };
+        let c = grey.mix(c, m.vivid);
+        let mut c = C(c.0 * k, c.1 * k, c.2 * k, 1.).mix(m.base, m.cover);
+        if let Some((a, b)) = m.lights {
+            c = c.mix(a, a.3 * (1. - x * 0.8 - y * 1.1).max(0.)).mix(b, b.3 * (x * 0.5 + y * 1.2 - 0.75).max(0.));
+        }
+        let c = c.mix(C(1., 1., 1., 1.), m.sheen * (1. - y * 1.5).max(0.).powi(2)).mix(C(0., 0., 0., 1.), m.sheen * 1.2 * (y - 0.5).max(0.));
+        for (o, v) in px[..3].iter_mut().zip([c.2, c.1, c.0]) {
+            *o = (v.clamp(0., 1.) * 255.).round() as u8;
         }
     }
+}
+/// Fine grey noise, the same every time.
+pub fn noise(seed: &mut u32) -> f32 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 17;
+    *seed ^= *seed << 5;
+    *seed as f32 / u32::MAX as f32
+}
+fn grain() -> Pix {
+    let mut seed = 0x2545_F491;
+    let px = (0..128 * 128).flat_map(|_| {
+        let v = noise(&mut seed) - 0.5;
+        let a = (v.abs() * 11.) as u8;
+        [if v > 0. { a } else { 0 }; 3].into_iter().chain([a])
+    }).collect();
+    Pix { w: 128, h: 128, px }
 }
 
 pub fn blur(p: &mut Pix, rad: i32) {

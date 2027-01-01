@@ -5,13 +5,17 @@
 mod app;
 #[cfg(feature = "demo")]
 mod demo;
+mod discord;
 mod ear;
+mod files;
 mod gfx;
+mod hand;
 mod icons;
 mod net;
 mod package;
 mod photos;
 mod reply;
+mod scenes;
 mod system;
 mod worker;
 
@@ -24,10 +28,11 @@ use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Ole::{IDropTarget, OleInitialize, RegisterDragDrop};
 use windows::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::*;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::SystemInformation::*;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -36,8 +41,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use app::{field, After, App, Mode, GH, GW, H, W};
-use gfx::{Gfx, Pix, R};
+use app::{After, App, Mode, GH, GW, H, W};
+use gfx::{Gfx, Pix, C, R};
 
 const WM_NEWS: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
@@ -57,6 +62,10 @@ struct Shell {
     last: Instant,
     moving: bool,
     tracking: bool,
+    /// What is behind the closed panel, as it is.
+    raw: Option<Pix>,
+    /// How long drawing takes, in ms.
+    cost: f32,
     /// Since when the panel is open.
     since: Option<Instant>,
 }
@@ -64,8 +73,10 @@ thread_local! {
     static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
     /// The small window with the text box, and the box.
     static BOX: Cell<(HWND, HWND)> = const { Cell::new((HWND(std::ptr::null_mut()), HWND(std::ptr::null_mut()))) };
-    /// Whether the panel is light, for the box to type in.
-    static LIGHT: Cell<bool> = const { Cell::new(false) };
+    /// The colour of the box to type in, and whether the panel is light.
+    static PAPER: Cell<(C, bool)> = const { Cell::new((C(0.13, 0.19, 0.28, 1.), false)) };
+    /// The panel, for files that are dropped on it.
+    static HOME: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     /// The program in front when the colours were last taken, and how often to look again.
     static FRONT: Cell<(isize, u8)> = const { Cell::new((0, 0)) };
     /// What Windows sends when the taskbar was started again.
@@ -121,7 +132,7 @@ fn main() {
 
 fn run() -> Result<()> {
     unsafe {
-        log("---- start 0.10");
+        log("---- start 1.7");
         if package::hand_over() {
             return Ok(());
         }
@@ -138,7 +149,7 @@ fn run() -> Result<()> {
             return Ok(());
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        OleInitialize(None)?;
         let inst: HINSTANCE = GetModuleHandleW(None)?.into();
         let arrow = LoadCursorW(None, IDC_ARROW)?;
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst, lpszClassName: w!("EdgeLight"), hCursor: arrow, ..Default::default() });
@@ -150,7 +161,7 @@ fn run() -> Result<()> {
         std::thread::spawn(move || worker::run(h, &rx));
         #[cfg(feature = "demo")]
         std::thread::spawn(move || demo::run(h, &rx));
-        let shell = Shell { app: App::new(tx, package::ours()), g: Gfx::new()?, scale: 1., last: Instant::now(), moving: false, tracking: false, since: None };
+        let shell = Shell { app: App::new(tx, package::ours()), g: Gfx::new()?, scale: 1., last: Instant::now(), moving: false, tracking: false, raw: None, cost: 0., since: None };
         SHELL.with(|s| *s.borrow_mut() = Some(shell));
         place(hwnd);
         blend(hwnd);
@@ -160,6 +171,11 @@ fn run() -> Result<()> {
         TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         SetTimer(Some(hwnd), T_WATCH, 1500, None);
         let _ = AddClipboardFormatListener(hwnd);
+        HOME.set(hwnd);
+        let target: IDropTarget = files::Target(|o| with(HOME.get(), |s| s.app.files_over(o))).into();
+        if let Err(e) = RegisterDragDrop(hwnd, &target) {
+            log(&format!("files cannot be dropped: {e}"));
+        }
         log("the line is on the screen");
         log_memory("running");
 
@@ -192,7 +208,7 @@ unsafe fn with(hwnd: HWND, f: impl FnOnce(&mut Shell)) {
     let after = SHELL.with(|s| {
         let Ok(mut s) = s.try_borrow_mut() else { return vec![] };
         let Some(s) = s.as_mut() else { return vec![] };
-        s.app.draft = !box_text().trim().is_empty();
+        s.app.draft = !s.app.searching() && !box_text().trim().is_empty();
         f(s);
         paint(hwnd, s);
         if s.app.moving() != s.moving {
@@ -211,6 +227,12 @@ unsafe fn with(hwnd: HWND, f: impl FnOnce(&mut Shell)) {
                 GetAsyncKeyState(i32::from(VK_LBUTTON.0));
                 SetTimer(Some(hwnd), T_OUTSIDE, 80, None);
             } else {
+                // Once is enough to see how this computer copes.
+                static TOLD: std::sync::Once = std::sync::Once::new();
+                TOLD.call_once(|| {
+                    log(&format!("one picture of the panel takes {:.1} ms", s.cost));
+                    log_memory("after the first use");
+                });
                 let _ = KillTimer(Some(hwnd), T_OUTSIDE);
             }
         }
@@ -219,6 +241,8 @@ unsafe fn with(hwnd: HWND, f: impl FnOnce(&mut Shell)) {
                 let _ = KillTimer(Some(hwnd), T_CLOCK);
             }
             ms => {
+                // A slow computer gets half as many pictures, a very slow one a third.
+                let ms = if ms < 30 { if s.cost > 18. { 62 } else if s.cost > 9. { 31 } else { ms } } else { ms };
                 SetTimer(Some(hwnd), T_CLOCK, ms, None);
             }
         }
@@ -239,6 +263,11 @@ unsafe fn with(hwnd: HWND, f: impl FnOnce(&mut Shell)) {
                 let _ = KillTimer(Some(hwnd), T_OUT);
                 SetTimer(Some(hwnd), T_IN, 170, None);
             }
+            After::NearIn => {
+                let _ = KillTimer(Some(hwnd), T_OUT);
+                SetTimer(Some(hwnd), T_IN, 260, None);
+            }
+            After::Frost => with(hwnd, frost),
             After::HoverOut => {
                 let _ = KillTimer(Some(hwnd), T_IN);
                 SetTimer(Some(hwnd), T_OUT, 280, None);
@@ -262,7 +291,7 @@ unsafe fn with(hwnd: HWND, f: impl FnOnce(&mut Shell)) {
                 std::thread::spawn(move || match c {
                     app::Clip::Text(s) => reply::copy(hwnd, &s),
                     app::Clip::Picture(b) => {
-                        let _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+                        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
                         reply::copy_picture(hwnd, &b)
                     }
                 });
@@ -270,6 +299,14 @@ unsafe fn with(hwnd: HWND, f: impl FnOnce(&mut Shell)) {
             After::Ring => {
                 let f = std::env::var("SystemRoot").unwrap_or_default() + "\\Media\\Alarm01.wav";
                 let _ = PlaySoundW(&HSTRING::from(f), None, SND_FILENAME | SND_ASYNC);
+            }
+            After::Visit(p) => {
+                ShellExecuteW(None, w!("open"), &HSTRING::from(p), None, None, SW_SHOWNORMAL);
+            }
+            After::HandOut(p) => {
+                if let Err(e) = files::hand_out(hwnd, &p) {
+                    log(&format!("dragging a file: {e}"));
+                }
             }
             After::Settings => {
                 ShellExecuteW(None, w!("open"), w!("ms-settings:privacy-notifications"), None, None, SW_SHOWNORMAL);
@@ -283,7 +320,6 @@ fn open_for(ms: u128) -> bool {
 }
 
 unsafe fn paint(hwnd: HWND, s: &mut Shell) {
-    #[cfg(feature = "demo")]
     let t0 = Instant::now();
     let (w, h) = ((W * s.scale).round() as i32, (H * s.scale).round() as i32);
     let r = s.g.size(w, h).and_then(|()| s.g.begin(s.scale)).and_then(|()| {
@@ -293,17 +329,10 @@ unsafe fn paint(hwnd: HWND, s: &mut Shell) {
     if let Err(e) = r {
         log(&format!("drawing: {e}"));
     }
+    let ms = t0.elapsed().as_secs_f32() * 1000.;
+    s.cost += (ms - s.cost) * 0.1;
     #[cfg(feature = "demo")]
-    {
-        thread_local!(static T: Cell<(u32, f32)> = const { Cell::new((0, 0.)) });
-        let (n, t) = T.get();
-        T.set((n + 1, t + t0.elapsed().as_secs_f32()));
-        if n == 99 {
-            log(&format!("drawing takes {:.1} ms", t * 10.));
-            T.set((0, 0.));
-        }
-        demo::dump(&s.g);
-    }
+    demo::drawn(&s.g, ms);
 }
 
 unsafe fn monitor() -> MONITORINFO {
@@ -334,7 +363,7 @@ unsafe fn screen(hwnd: HWND, k: f32) -> Option<Pix> {
     GetWindowRect(hwnd, &mut r).ok()?;
     let p = |v: f32| (v * k) as i32;
     let (x, y, w, h) = (r.right - p(GW), (r.top + r.bottom) / 2 - p(GH / 2.), p(GW - 16.), p(GH));
-    let (tw, th) = (72, 88);
+    let (tw, th) = (96, 120);
     let from = GetDC(None);
     let dc = CreateCompatibleDC(Some(from));
     let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: tw, biHeight: -th, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
@@ -360,25 +389,50 @@ unsafe fn screen(hwnd: HWND, k: f32) -> Option<Pix> {
 /// message is out, it would only see itself.
 unsafe fn blend(hwnd: HWND) {
     let k = SHELL.with(|s| s.try_borrow().ok().and_then(|s| s.as_ref().filter(|s| s.app.slim()).map(|s| s.scale)));
-    let Some(mut pic) = k.and_then(|k| screen(hwnd, k)) else { return };
+    let Some(pic) = k.and_then(|k| screen(hwnd, k)) else { return };
     with(hwnd, |s| {
-        s.app.tone(&pic);
-        LIGHT.set(s.app.light);
-        s.g.light = s.app.light;
-        gfx::frost(&mut pic, s.app.light);
-        s.g.keep("glass", &pic);
+        s.raw = Some(pic);
+        frost(s);
     });
+}
+/// Makes the glass from what was behind.
+fn frost(s: &mut Shell) {
+    let Some(mut pic) = s.raw.clone() else { return };
+    s.app.still = !movement();
+    s.app.tone(&pic);
+    s.g.light = s.app.light;
+    gfx::frost(&mut pic, &s.app.style.glass(s.app.light, !see_through()), s.app.light);
+    // Boxes have one colour, because the real text box can only have one.
+    let n = (pic.w * pic.h).max(1) as f32 * 255.;
+    let mean = |i: usize| pic.px.iter().skip(i).step_by(4).map(|v| f32::from(*v)).sum::<f32>() / n;
+    s.app.paper = C(mean(2), mean(1), mean(0), 1.).mix(C(1., 1., 1., 1.), if s.app.light { 0.5 } else { 0.11 });
+    PAPER.set((s.app.paper, s.app.light));
+    s.g.keep("glass", &pic);
+    s.app.glass += 1;
+}
+/// Whether Windows is set to show movement.
+fn movement() -> bool {
+    let mut on = windows::core::BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut on).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    on.as_bool()
+}
+/// Whether Windows is set to show see-through windows.
+fn see_through() -> bool {
+    let (mut v, mut n) = (1u32, 4u32);
+    unsafe {
+        let _ = RegGetValueW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("EnableTransparency"), RRF_RT_REG_DWORD, None, Some((&raw mut v).cast()), Some(&raw mut n));
+    }
+    v != 0
 }
 
 // ---- the reply box: a real Windows text box, so every keyboard and language works
 
-fn field_colour(light: bool) -> COLORREF {
-    let c = field(light);
-    COLORREF(u32::from(c.0) | u32::from(c.1) << 8 | u32::from(c.2) << 16)
-}
-fn field_brush() -> HBRUSH {
-    thread_local!(static B: [HBRUSH; 2] = [false, true].map(|l| unsafe { CreateSolidBrush(field_colour(l)) }));
-    B.with(|b| b[usize::from(LIGHT.get())])
+fn paper() -> COLORREF {
+    let b = |v: f32, s: u32| ((v.clamp(0., 1.) * 255.).round() as u32) << s;
+    let c = PAPER.get().0;
+    COLORREF(b(c.0, 0) | b(c.1, 8) | b(c.2, 16))
 }
 unsafe fn show_box(hwnd: HWND) {
     let (q, k) = SHELL.with(|s| s.borrow().as_ref().map_or((R::default(), 1.), |s| (s.app.field, s.scale)));
@@ -403,9 +457,10 @@ unsafe fn hide_box(hwnd: HWND) {
     let (host, e) = BOX.replace(Default::default());
     if !host.is_invalid() {
         let f = SendMessageW(e, WM_GETFONT, None, None);
+        // First, so the focus never goes to another program in between.
+        let _ = SetForegroundWindow(hwnd);
         let _ = DestroyWindow(host);
         let _ = DeleteObject(HGDIOBJ(f.0 as _));
-        let _ = SetForegroundWindow(hwnd);
     }
 }
 unsafe fn box_text() -> String {
@@ -432,14 +487,24 @@ extern "system" fn boxproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_ERASEBKGND => {
                 let mut r = RECT::default();
                 let _ = GetClientRect(hwnd, &mut r);
-                FillRect(HDC(wp.0 as _), &r, field_brush());
+                SetDCBrushColor(HDC(wp.0 as _), paper());
+                FillRect(HDC(wp.0 as _), &r, HBRUSH(GetStockObject(DC_BRUSH).0));
                 return LRESULT(1);
             }
             WM_CTLCOLOREDIT => {
                 let dc = HDC(wp.0 as _);
-                SetTextColor(dc, COLORREF(if LIGHT.get() { 0x0020_1c1e } else { 0x00f2_f0f5 }));
-                SetBkColor(dc, field_colour(LIGHT.get()));
-                return LRESULT(field_brush().0 as isize);
+                SetTextColor(dc, COLORREF(if PAPER.get().1 { 0x0020_1c1e } else { 0x00f2_f0f5 }));
+                SetBkColor(dc, paper());
+                SetDCBrushColor(dc, paper());
+                return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+            }
+            WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE => {
+                let t = box_text();
+                with(HOME.get(), |s| {
+                    if s.app.searching() {
+                        s.app.find = t;
+                    }
+                });
             }
             WM_ACTIVATE if wp.0 & 0xffff == 0 => {
                 if let Ok(main) = GetWindow(hwnd, GW_OWNER) {
@@ -493,7 +558,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         match msg {
             WM_NEWS => {
                 let m = *Box::from_raw(lp.0 as *mut worker::Msg);
-                with(hwnd, |s| s.app.hear(m, &mut s.g));
+                // The bars are drawn with the next picture of the music.
+                if let worker::Msg::Bands(b) = m {
+                    let wake = SHELL.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(|s| s.app.sound(b))));
+                    if wake == Some(true) {
+                        with(hwnd, |_| {});
+                    }
+                } else {
+                    with(hwnd, |s| s.app.hear(m, &mut s.g));
+                }
             }
             WM_MOUSEMOVE => {
                 let changed = SHELL.with(|s| {
@@ -549,7 +622,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     s.last = Instant::now();
                     s.app.step(dt);
                 }),
-                T_CLOCK => with(hwnd, |_| {}),
+                // While something moves, that is drawn anyway.
+                T_CLOCK => if !SHELL.with(|s| s.try_borrow().is_ok_and(|s| s.as_ref().is_some_and(|s| s.moving))) { with(hwnd, |_| {}) },
                 T_PEEK => {
                     let _ = KillTimer(Some(hwnd), T_PEEK);
                     with(hwnd, |s| s.app.peek_over());
@@ -557,7 +631,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 T_LEFT => {
                     let _ = KillTimer(Some(hwnd), T_LEFT);
                     let front = GetForegroundWindow();
-                    if !front.is_invalid() && front != hwnd && front != BOX.get().0 && open_for(700) {
+                    // The simulator's window manager takes the focus by itself.
+                    if !cfg!(feature = "demo") && !front.is_invalid() && front != hwnd && front != BOX.get().0 && open_for(700) {
                         with(hwnd, |s| {
                             if s.app.mode == Mode::Open {
                                 s.app.go(Mode::Shut, 0.);
@@ -601,7 +676,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let rings = SHELL.with(|s| {
                         let Ok(mut s) = s.try_borrow_mut() else { return false };
                         let Some(s) = s.as_mut() else { return false };
-                        s.app.draft = !box_text().trim().is_empty();
+                        s.app.draft = !s.app.searching() && !box_text().trim().is_empty();
                         s.app.due()
                     });
                     if rings {

@@ -1,5 +1,6 @@
 //! Lyrics from LRCLIB, weather from Open-Meteo, and the logos of websites from
-//! themselves. Only the song's name, or the town that was typed, leaves the computer. How songs are searched
+//! themselves. Only the song's name, or the town that
+//! was typed, leaves the computer. How songs are searched
 //! follows PixelPerch (MIT).
 use serde_json::Value;
 use windows::core::{w, Error, Result, HSTRING, PCWSTR};

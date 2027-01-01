@@ -2,7 +2,7 @@
 //! icons of other apps.
 use std::collections::{HashMap, HashSet};
 
-use windows::core::{w, Result, BOOL, HSTRING, PCWSTR};
+use windows::core::{w, Result, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::ApplicationModel::{StartupTask, StartupTaskState};
 use windows::Devices::Radios::*;
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
@@ -18,6 +18,7 @@ use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::Win32::System::Power::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::Threading::*;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -55,6 +56,10 @@ pub struct Proc {
     pub mb: u64,
     /// Its windows, to ask them to close.
     pub windows: Vec<isize>,
+    /// What the first of them says at its top.
+    pub title: String,
+    /// Its file, for the icon.
+    pub exe: String,
 }
 
 unsafe fn volume(mic: bool) -> Result<IAudioEndpointVolume> {
@@ -97,6 +102,15 @@ fn set_start(on: bool) -> Result<()> {
         let exe = std::env::current_exe().map(|p| format!("\"{}\"\0", p.display())).unwrap_or_default();
         let v: Vec<u16> = exe.encode_utf16().collect();
         RegSetKeyValueW(HKEY_CURRENT_USER, RUN, w!("EdgeLight"), REG_SZ.0, Some(v.as_ptr().cast()), (v.len() * 2) as u32).ok()
+    }
+}
+
+pub fn mic_muted() -> bool {
+    unsafe { volume(true).and_then(|v| v.GetMute()) }.is_ok_and(|m| m.as_bool())
+}
+pub fn mute_mic(on: bool) {
+    if let Err(e) = unsafe { volume(true).and_then(|v| v.SetMute(on, std::ptr::null())) } {
+        log(&format!("microphone: {e}"));
     }
 }
 
@@ -205,7 +219,9 @@ pub fn programs() -> Vec<Proc> {
     let win = windows_open();
     let mut v: Vec<Proc> = by.into_iter().filter(|(n, _)| !n.is_empty()).map(|(name, (bytes, ids))| {
         let windows = if name == DESKTOP { vec![] } else { win.iter().filter(|w| ids.contains(&w.1)).map(|w| w.0).collect() };
-        Proc { name, mb: bytes >> 20, windows }
+        let first = win.iter().find(|w| windows.first() == Some(&w.0));
+        let exe = first.and_then(|w| exe(w.1)).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        Proc { name, mb: bytes >> 20, title: first.map(|w| w.2.clone()).unwrap_or_default(), windows, exe }
     }).collect();
     v.sort_by(|a, b| b.mb.cmp(&a.mb).then_with(|| a.name.cmp(&b.name)));
     v.truncate(20);
@@ -260,18 +276,95 @@ fn called(exe: &str) -> String {
         }
     }.into()
 }
-fn windows_open() -> Vec<(isize, u32)> {
+/// The file of a running program.
+pub fn exe(id: u32) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?;
+        let (mut b, mut n) = ([0u16; 600], 600);
+        let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n);
+        let _ = CloseHandle(h);
+        r.ok().map(|()| std::ffi::OsString::from_wide(&b[..n as usize]).into())
+    }
+}
+/// Brings a window to the front.
+pub fn switch_to(w: isize) {
+    let w = HWND(w as _);
+    unsafe {
+        if IsIconic(w).as_bool() {
+            let _ = ShowWindow(w, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(w);
+    }
+}
+fn windows_open() -> Vec<(isize, u32, String)> {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
-        let v = &mut *(l.0 as *mut Vec<(isize, u32)>);
+        let v = &mut *(l.0 as *mut Vec<(isize, u32, String)>);
         if IsWindowVisible(h).as_bool() && GetWindowTextLengthW(h) > 0 && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0 {
             let mut p = 0;
             GetWindowThreadProcessId(h, Some(&mut p));
-            v.push((h.0 as isize, p));
+            let mut b = [0u16; 200];
+            let n = GetWindowTextW(h, &mut b).max(0) as usize;
+            v.push((h.0 as isize, p, String::from_utf16_lossy(&b[..n])));
         }
         BOOL(1)
     }
     let mut v = Vec::new();
     let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut v as isize)) };
+    v
+}
+/// How a window looks now, also behind others; where its corner is on the screen.
+pub fn picture(w: isize) -> Option<(i32, i32, Pix)> {
+    use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+    unsafe {
+        let h = HWND(w as _);
+        let mut r = RECT::default();
+        if IsIconic(h).as_bool() || GetWindowRect(h, &mut r).is_err() {
+            return None;
+        }
+        let (w, hi) = (r.right - r.left, r.bottom - r.top);
+        if w < 1 || hi < 1 || w > 8000 || hi > 8000 {
+            return None;
+        }
+        let from = GetDC(None);
+        let dc = CreateCompatibleDC(Some(from));
+        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -hi, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        let mut out = None;
+        if let Ok(b) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            let old = SelectObject(dc, b.into());
+            if PrintWindow(h, dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() {
+                let _ = GdiFlush();
+                let mut px = std::slice::from_raw_parts(bits.cast::<u8>(), (w * hi * 4) as usize).to_vec();
+                px.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+                out = Some((r.left, r.top, Pix { w: w as u32, h: hi as u32, px }));
+            }
+            SelectObject(dc, old);
+            let _ = DeleteObject(b.into());
+        }
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, from);
+        out
+    }
+}
+pub fn title(w: isize) -> String {
+    let mut b = [0u16; 400];
+    let n = unsafe { GetWindowTextW(HWND(w as _), &mut b) }.max(0) as usize;
+    String::from_utf16_lossy(&b[..n])
+}
+/// The main windows made like a website's of some programs, also hidden ones.
+pub fn windows_of(own: impl Fn(u32) -> bool) -> Vec<isize> {
+    let (mut v, mut h) = (vec![], None);
+    unsafe {
+        while let Ok(n) = FindWindowExW(None, h, w!("Chrome_WidgetWin_1"), None) {
+            let mut p = 0;
+            GetWindowThreadProcessId(n, Some(&mut p));
+            if own(p) && GetWindowTextLengthW(n) > 0 {
+                v.push(n.0 as isize);
+            }
+            h = Some(n);
+        }
+    }
     v
 }
 /// Asks a program to close, as its own X would, so it can still offer to save.
@@ -347,9 +440,13 @@ fn bmp(d: &[u8]) -> Option<Vec<u8>> {
 
 /// The icon an app has in the Start menu.
 pub fn icon(aumid: &str) -> Result<Pix> {
+    shown(&format!("shell:AppsFolder\\{aumid}"), 64, true)
+}
+/// How Explorer shows something: its icon, or a small picture of what is in it.
+pub fn shown(name: &str, size: i32, icon: bool) -> Result<Pix> {
     unsafe {
-        let f: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(format!("shell:AppsFolder\\{aumid}")), None)?;
-        let b = f.GetImage(SIZE { cx: 64, cy: 64 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)?;
+        let f: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(name), None)?;
+        let b = f.GetImage(SIZE { cx: size, cy: size }, if icon { SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK } else { SIIGBF_BIGGERSIZEOK })?;
         let mut m = BITMAP::default();
         GetObjectW(b.into(), size_of::<BITMAP>() as i32, Some((&raw mut m).cast()));
         let (w, h) = (m.bmWidth, m.bmHeight.abs());
@@ -359,8 +456,12 @@ pub fn icon(aumid: &str) -> Result<Pix> {
         let n = GetDIBits(dc, b, 0, h as u32, Some(px.as_mut_ptr().cast()), &mut bi, DIB_RGB_COLORS);
         let _ = DeleteDC(dc);
         let _ = DeleteObject(b.into());
-        if n == 0 || px.iter().skip(3).step_by(4).all(|a| *a == 0) {
-            return Err(E_FAIL.into());
+        if px.iter().skip(3).step_by(4).all(|a| *a == 0) {
+            if n == 0 || icon {
+                return Err(E_FAIL.into());
+            }
+            // Pictures of films have no fourth byte.
+            px.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
         }
         Ok(Pix { w: w as u32, h: h as u32, px })
     }
