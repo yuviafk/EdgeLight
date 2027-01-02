@@ -1456,7 +1456,7 @@ impl App {
             self.tab = Tab::Notes;
             return self.go(Mode::Open, 60.);
         }
-        let _ = self.tx.send(Cmd::Open { app: n.app.clone(), aumid: n.aumid.clone(), who: n.who.clone() });
+        let _ = self.tx.send(Cmd::Open { app: n.app.clone(), aumid: n.aumid.clone(), who: n.who.clone(), said: n.text.clone() });
         self.drop_note(n.id);
         self.go(Mode::Shut, 0.);
     }
@@ -1502,7 +1502,7 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let _ = self.tx.send(Cmd::Reply { app: n.app.clone(), aumid: n.aumid.clone(), who: n.who.clone(), text: text.into() });
+        let _ = self.tx.send(Cmd::Reply { app: n.app.clone(), aumid: n.aumid.clone(), who: n.who.clone(), said: n.text.clone(), text: text.into() });
         self.drop_note(n.id);
         self.go(Mode::Shut, 0.);
     }

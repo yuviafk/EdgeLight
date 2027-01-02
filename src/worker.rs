@@ -60,8 +60,9 @@ pub enum Cmd {
     List,
     /// The song is followed also while the panel is closed, for its words.
     Follow(bool),
-    Open { app: String, aumid: String, who: String },
-    Reply { app: String, aumid: String, who: String, text: String },
+    /// `said` is what was in the message, to know it again in the app.
+    Open { app: String, aumid: String, who: String, said: String },
+    Reply { app: String, aumid: String, who: String, said: String, text: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -384,13 +385,13 @@ impl State {
                     }
                 });
             }
-            Cmd::Open { app, aumid, who } => {
-                std::thread::spawn(move || reply::open_chat(&app, &aumid, &who));
+            Cmd::Open { app, aumid, who, said } => {
+                std::thread::spawn(move || reply::open_chat(&app, &aumid, &who, &said));
             }
-            Cmd::Reply { app, aumid, who, text } => {
+            Cmd::Reply { app, aumid, who, said, text } => {
                 let hwnd = self.hwnd;
                 std::thread::spawn(move || {
-                    let done = reply::send(hwnd, &app, &aumid, &who, &text);
+                    let done = reply::send(hwnd, &app, &aumid, &who, &said, &text);
                     post(hwnd, Msg::Replied { app, who, done });
                 });
             }

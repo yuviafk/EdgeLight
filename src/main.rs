@@ -265,7 +265,7 @@ fn told_slow(what: &str, ms: u128) {
 
 fn run() -> Result<()> {
     unsafe {
-        log("---- start 2.11.1");
+        log("---- start 2.12.1");
         if std::env::args().any(|a| a == "--again") {
             // The one before is just closing.
             for _ in 0..60 {

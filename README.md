@@ -1,3 +1,5 @@
+<img src="docs/logo.png" width="96" alt="Edge light logo">
+
 # Edge light
 
 A small black notch at the top of a Windows screen that opens when the mouse
@@ -39,7 +41,8 @@ For Windows 10 (2004) and 11. It is an early version, mostly tested in a simulat
 - **Ctrl+Alt+E** opens and closes it. Then Tab, the arrows, Enter and Esc work.
 - A reply you send here opens the chat, puts the words in and sends them, but only when the box says by
   name whose it is and nothing else was written in it. Otherwise it is typed or copied, and you press Enter.
-  This is new and still being tried out on a real computer. Replies to server channels are only copied.
+  This is new and still being tried out on a real computer. In a
+  server's channel it is sent only where the message you answer is seen, or in the chat of the call you are in.
 - Discord tells nothing while it is closed or made small. During a call EdgeLight keeps its window
   open unseen, and closes it again after the call.
 - Who talks is seen from the ring that Discord draws: a small picture of that part of its window is
