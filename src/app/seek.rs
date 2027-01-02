@@ -141,7 +141,7 @@ impl App {
         }
         self.hunt.pick = (self.hunt.pick as i32 + by).rem_euclid(n) as usize;
         let (at, high) = (self.hunt.pick as f32 * HIT, self.hunt_view);
-        self.scroll = self.scroll.clamp((at + HIT - high).max(0.), at);
+        self.scroll = self.scroll.max(at + HIT - high).min(at);
     }
     pub(super) fn open_hit(&mut self, i: usize, folder: bool) {
         let i = self.hunt.held.take().and_then(|w| self.hunt.hits.iter().position(|h| h.what == w)).unwrap_or(i);

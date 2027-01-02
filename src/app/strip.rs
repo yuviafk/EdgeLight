@@ -183,32 +183,43 @@ impl App {
     pub fn beside(&self) -> bool {
         !self.notched() && self.mode == Mode::Shut && !self.hidden && self.drag == Drag::No && self.strip_call().is_some()
     }
+    /// A part of the edge itself, like the notch at the top: black, with hollow
+    /// shoulders, `high` along the edge and `wide` into the screen.
+    fn bay(g: &mut Gfx, high: f32, wide: f32) -> R {
+        let v: Vec<_> = notch::contour(high, wide).into_iter().map(|(x, y)| (W - y, CY + x - NW / 2.)).collect();
+        g.shade(r(W - wide, CY - high / 2., wide + 20., high), 12f32.min(high / 4.), 0.35);
+        g.shape_run(&v, (W, 0.), (W - wide, 0.), &[(0., C(0., 0., 0., 1.)), (0.6, C(0., 0., 0., 1.)), (1., C(0.05, 0.057, 0.068, 1.))], 1.);
+        r(W - wide, CY - high / 2., wide, high)
+    }
     pub(super) fn faces_beside(&mut self, g: &mut Gfx, hits: &mut Vec<(R, Act)>) {
         let Some(c) = self.strip_call().cloned() else { return };
         let (v, more) = self.crowd(&c, 4);
         let off = Self::faceless(&c);
-        let h = (v.len().max(1) + usize::from(off) + usize::from(more > 0)) as f32 * 23. + 7.;
-        let q = r(W - 62., CY - h / 2., 30., h);
-        g.fill(q, 15., C(0.02, 0.025, 0.035, 0.62));
-        g.ring(q, 15., C(1., 1., 1., 0.12), 1.);
+        let news: Vec<C> = self.notes.iter().take(3).map(|n| self.app_colour(n)).collect();
+        let h = (v.len().max(1) + usize::from(off)) as f32 * 30. + if more > 0 { 20. } else { 0. } + if news.is_empty() { 0. } else { 12. } + 16.;
+        let q = Self::bay(g, h, 38.);
         let (light, paper) = (g.light, self.paper);
         g.light = false;
-        self.paper = C(0.05, 0.055, 0.07, 1.);
-        let (x, mut y) = (q.x + 15., q.y + 15.);
+        self.paper = C(0., 0., 0., 1.);
+        let (x, mut y) = (q.x + 19., q.y + 23.);
         for p in v {
-            self.face_of(g, &c, p, x, y, 9.);
-            y += 23.;
-        }
-        if more > 0 {
-            g.text(&format!("+{more}"), r(q.x, y - 10., 30., 20.), 12., true, Al::Mid, C::WHITE);
-            y += 23.;
+            self.face_of(g, &c, p, x, y, 11.5);
+            y += 30.;
         }
         if c.people.is_empty() {
-            g.icon(PHONES, x, y, 15., call::GREEN, false);
-            y += 23.;
+            g.icon(PHONES, x, y, 16., call::GREEN, false);
+            y += 30.;
         }
         if off {
             g.icon(if c.deaf { PHONES_OFF } else { MIC }, x, y, 15., C(1., 0.55, 0.53, 1.), false);
+            y += 30.;
+        }
+        if more > 0 {
+            g.text(&format!("+{more}"), r(q.x, y - 15., 38., 20.), 12., true, Al::Mid, C::WHITE);
+            y += 20.;
+        }
+        for (i, c) in news.iter().enumerate() {
+            g.dot(x + (i as f32 - (news.len() - 1) as f32 / 2.) * 8., y - 8., 2.2, *c);
         }
         (g.light, self.paper) = (light, paper);
         hits.push((q, Act::Grab));
@@ -227,12 +238,12 @@ impl App {
         let call = self.strip_call().map_or(0., |c| c.people.len().clamp(1, 4) as f32 * 22. + if self.crowd(c, 4).1 > 0 { 24. } else { 0. } + if Self::faceless(c) { 22. } else { 0. } + 6.);
         let words = if self.strip_words() { WORDS } else if self.flashing() { 150. } else { 0. };
         let w = 12. + call + words + 8.;
-        r(W - w - 8., CY - HIGH / 2., w, HIGH)
+        r(W - w, CY - HIGH / 2., w, HIGH)
     }
     pub(super) fn strip_view(&self) -> R {
         // As wide as it can get, so that the window keeps its size.
         let w = 12. + 4. * 22. + 24. + 28. + WORDS + 8.;
-        r(W - w - 8., CY - HIGH / 2. - 4., w + 8., HIGH + 8.)
+        r(W - w - 12., CY - HIGH / 2. - 14., w + 12., HIGH + 28.)
     }
     /// How often it has to look for the next line, in ms, or 0.
     pub(super) fn strip_ticking(&self) -> u32 {
@@ -254,11 +265,10 @@ impl App {
             return;
         }
         let q = self.strip_at();
-        g.fill(q, HIGH / 2., C(0.02, 0.025, 0.035, 0.62));
-        g.ring(q, HIGH / 2., C(1., 1., 1., 0.12), 1.);
+        Self::bay(g, q.h, q.w);
         let (light, paper) = (g.light, self.paper);
         g.light = false;
-        self.paper = C(0.05, 0.055, 0.07, 1.);
+        self.paper = C(0., 0., 0., 1.);
         let (mut x, cy) = (q.x + 10., q.y + HIGH / 2.);
         if let Some(c) = self.strip_call().cloned() {
             let (v, more) = self.crowd(&c, 4);

@@ -42,8 +42,8 @@ impl Item {
         })
     }
 }
-/// How many icons are always in sight in the notch.
-pub const TOP: usize = 6;
+/// How many icons are always in sight in the notch, beside More and the call.
+pub const TOP: usize = 8;
 
 /// Keys that work in every program.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -169,6 +169,16 @@ impl Plan {
 }
 
 const ROW_H: f32 = 32.;
+/// The rows while they are sorted: where each one is drawn now, from the top of
+/// the page, and where the hand holds the one that is pulled.
+#[derive(Default)]
+pub struct Sorting {
+    at: Vec<(Item, f32)>,
+    drawn: Option<Instant>,
+    grab: f32,
+    y: f32,
+    pub moving: bool,
+}
 impl App {
     /// The tabs beside the panel, in their order.
     pub(super) fn side_tabs(&self) -> Vec<(Act, &'static str, &'static str)> {
@@ -246,7 +256,10 @@ impl App {
                 if notch { self.plan.across = k } else { self.plan.down = k }
             }
             Drag::Sort(i) => {
-                if let Some(to) = self.sort_at.iter().min_by(|a, b| (a.1 - y).abs().total_cmp(&(b.1 - y).abs())).map(|a| a.0).filter(|t| *t != i) {
+                self.sorting.y = y;
+                // The middle of the row counts, not the finger on it.
+                let mid = y - self.sorting.grab + ROW_H / 2.;
+                if let Some(to) = self.sort_at.iter().min_by(|a, b| (a.1 - mid).abs().total_cmp(&(b.1 - mid).abs())).map(|a| a.0).filter(|t| *t != i) {
                     let to = self.plan.order.iter().position(|x| *x == to).unwrap_or(0);
                     self.plan.put(i, to);
                 }
@@ -256,6 +269,53 @@ impl App {
             }
             _ => {}
         }
+    }
+    /// A row is taken: the hand keeps the place on it where it took it.
+    pub(super) fn take_row(&mut self, i: Item, y: f32) {
+        let at = self.sort_at.iter().find(|a| a.0 == i).map_or(y, |a| a.1 - ROW_H / 2.);
+        (self.sorting.grab, self.sorting.y) = (y - at, y);
+    }
+    /// Where a row that belongs at `to` is drawn now.
+    fn glide(&mut self, i: Item, to: f32, k: f32) -> f32 {
+        let Some(a) = self.sorting.at.iter_mut().find(|a| a.0 == i) else {
+            self.sorting.at.push((i, to));
+            return to;
+        };
+        a.1 += (to - a.1) * k;
+        if (to - a.1).abs() < 0.3 { a.1 = to } else { self.sorting.moving = true }
+        a.1
+    }
+    fn plan_row(&mut self, g: &mut Gfx, hits: &mut Vec<(R, Act)>, i: Item, x: f32, y: f32, w: f32) {
+        let (d, name) = i.show();
+        let (there, end, held) = (!self.plan.hidden.contains(&i), x + w, self.drag == Drag::Sort(i));
+        let (q, a) = (r(x, y, w, ROW_H), Act::Sort(i));
+        let (first, last, show) = (Act::First(i), Act::Last(i), Act::Show(i));
+        let hot = self.drag == Drag::No && [&a, &first, &last, &show].iter().any(|a| self.hot(a));
+        if held {
+            // Lifted off the others.
+            g.shade(r(x - 6., y + 1., w + 12., ROW_H - 2.), 9., 0.6);
+            g.fill(r(x - 7., y, w + 14., ROW_H), 10., self.paper.mix(C::WHITE, 0.2).a(1.));
+            g.ring(r(x - 7., y, w + 14., ROW_H), 10., C::WHITE.a(0.3), 1.);
+        } else if hot {
+            g.fill(r(x - 6., y + 1., w + 12., ROW_H - 2.), 9., C::WHITE.a(0.07));
+        }
+        let dim = if there { 1. } else { 0.45 };
+        for k in 0..6 {
+            g.dot(x + 4. + (k % 2) as f32 * 5., y + 11. + (k / 2) as f32 * 5., 1.25, C::WHITE.a(if held || hot { 0.95 } else { 0.45 }));
+        }
+        g.icon(d, x + 33., y + 16., 17., C::WHITE.a(dim), false);
+        g.text(name, r(x + 54., y, 90., ROW_H), 13.5, held, Al::Left, C::WHITE.a(dim));
+        hits.push((q, a));
+        if hot && there {
+            for (k, (s, a)) in [("First", first), ("Last", last)].into_iter().enumerate() {
+                let p = r(end - 136. + k as f32 * 46., y + 6., 42., 20.);
+                g.fill(p, 10., C::WHITE.a(0.12 + 0.14 * self.warm(&a)));
+                g.text(s, p, 11.5, false, Al::Mid, C::WHITE);
+                hits.push((p, a));
+            }
+        }
+        self.switch_at(g, end - 34., y + 6.5, there, &show);
+        hits.push((r(end - 40., y, 42., ROW_H), show));
     }
     /// Everything between `q.x` and its right side; what is too much scrolls.
     pub(super) fn plan_page(&mut self, g: &mut Gfx, hits: &mut Vec<(R, Act)>, q: R) {
@@ -292,13 +352,20 @@ impl App {
 
         head(g, "Icons", y);
         y += 22.;
-        g.text(if notch { "Drag to sort. The first six are always in sight." } else { "Drag to sort." }, r(x, y, w, 18.), 12.5, false, Al::Left, C::WHITE.a(0.7));
+        g.text(if notch { "Drag to sort. The first eight are always in sight." } else { "Drag to sort." }, r(x, y, w, 18.), 12.5, false, Al::Left, C::WHITE.a(0.7));
         y += 24.;
         self.sort_at.clear();
         self.sort_view = (view.y, view.y + view.h);
-        let mut n = 0;
+        let (now, calm) = (Instant::now(), self.calm());
+        let dt = self.sorting.drawn.replace(now).map_or(9., |t| (now - t).as_secs_f32());
+        if dt > 0.4 && !matches!(self.drag, Drag::Sort(_)) {
+            // The page was away: nothing glides into place.
+            self.sorting.at.clear();
+        }
+        let k = if calm { 1. } else { 1. - (-dt.min(0.05) * 19.).exp() };
+        self.sorting.moving = false;
+        let (mut n, mut above) = (0, None);
         for i in self.plan.order.clone() {
-            let (d, name) = i.show();
             let there = !self.plan.hidden.contains(&i);
             // At the side these two belong to other pages.
             if !notch && matches!(i, Item::Mixer | Item::Files) {
@@ -311,31 +378,20 @@ impl App {
             }
             n += usize::from(there);
             self.sort_at.push((i, y + ROW_H / 2.));
-            let (q, a) = (r(x, y, w, ROW_H), Act::Sort(i));
-            let held = self.drag == Drag::Sort(i);
-            let (first, last, show) = (Act::First(i), Act::Last(i), Act::Show(i));
-            let hot = self.drag == Drag::No && [&a, &first, &last, &show].iter().any(|a| self.hot(a));
-            if held || hot {
-                g.fill(r(x - 6., y + 1., w + 12., ROW_H - 2.), 9., C::WHITE.a(if held { 0.2 } else { 0.07 }));
+            if self.drag == Drag::Sort(i) {
+                // In the hand, and drawn last, above the others.
+                let at = (self.sorting.y - self.sorting.grab).min(view.y + view.h - ROW_H + 8.).max(view.y - 8.);
+                self.sorting.at.retain(|a| a.0 != i);
+                self.sorting.at.push((i, at - y0));
+                above = Some((i, at));
+            } else {
+                let at = y0 + self.glide(i, y - y0, k);
+                self.plan_row(g, hits, i, x, at, w);
             }
-            let dim = if there { 1. } else { 0.45 };
-            for k in 0..6 {
-                g.dot(x + 4. + (k % 2) as f32 * 5., y + 11. + (k / 2) as f32 * 5., 1.25, C::WHITE.a(if held || hot { 0.95 } else { 0.45 }));
-            }
-            g.icon(d, x + 33., y + 16., 17., C::WHITE.a(dim), false);
-            g.text(name, r(x + 54., y, 90., ROW_H), 13.5, held, Al::Left, C::WHITE.a(dim));
-            hits.push((q, a));
-            if hot && there {
-                for (k, (s, a)) in [("First", first), ("Last", last)].into_iter().enumerate() {
-                    let p = r(end - 136. + k as f32 * 46., y + 6., 42., 20.);
-                    g.fill(p, 10., C::WHITE.a(0.12 + 0.14 * self.warm(&a)));
-                    g.text(s, p, 11.5, false, Al::Mid, C::WHITE);
-                    hits.push((p, a));
-                }
-            }
-            self.switch_at(g, end - 34., y + 6.5, there, &show);
-            hits.push((r(end - 40., y, 42., ROW_H), show));
             y += ROW_H;
+        }
+        if let Some((i, at)) = above {
+            self.plan_row(g, hits, i, x, at, w);
         }
         y += 12.;
 
@@ -428,11 +484,54 @@ mod tests {
         assert!(!k(0, 0x4d).fits() && !k(4, 0x4d).fits() && !k(2, 0x43).fits() && !k(1, 0x20).fits() && !k(2, 0x11).fits() && !k(0, 0x7b).fits());
     }
     #[test]
+    fn a_row_follows_the_hand_and_the_others_glide() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (mut a, mut g) = (App::new(tx, true), Gfx::new().unwrap());
+        g.size(NW as i32, NH as i32).unwrap();
+        a.look = Look::Notch;
+        a.act(Act::Tab(Tab::Plan));
+        a.go(Mode::Open, 0.);
+        a.no.settle(true);
+        let draw = |a: &mut App, g: &mut Gfx| { g.begin(1.).unwrap(); a.draw(g); };
+        draw(&mut a, &mut g);
+        a.scroll = 110.;
+        draw(&mut a, &mut g);
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        draw(&mut a, &mut g);
+        let at = |a: &App, i| a.hits.iter().find(|h| h.1 == Act::Sort(i)).map(|h| h.0).unwrap();
+        let (q, was) = (at(&a, Item::Clock), at(&a, Item::Mixer).y);
+        assert!(was < q.y && !a.sorting.moving, "{was} {}", q.y);
+        a.mouse_down(q.x + 20., q.y + 25.);
+        a.mouse_move(q.x + 20., q.y - 12.);
+        draw(&mut a, &mut g);
+        // Held where it was taken, and the one it passed is on its way, not there yet.
+        let now = at(&a, Item::Mixer).y;
+        assert!((at(&a, Item::Clock).y - (q.y - 37.)).abs() < 0.1 && a.plan.order[1] == Item::Clock && now < was + 31. && a.sorting.moving && a.moving());
+        for _ in 0..60 {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            draw(&mut a, &mut g);
+        }
+        assert!((at(&a, Item::Mixer).y - (was + 32.)).abs() < 0.5 && !a.sorting.moving);
+        // Let go, it glides into its place too.
+        a.mouse_up(q.x + 20., q.y - 12.);
+        draw(&mut a, &mut g);
+        assert!(a.moving() && (at(&a, Item::Clock).y - was).abs() > 1.);
+        for _ in 0..60 {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            draw(&mut a, &mut g);
+        }
+        assert!((at(&a, Item::Clock).y - was).abs() < 0.5 && !a.sorting.moving);
+        // Ten in the row with More and the call, none on top of another.
+        let n = a.hits.iter().filter(|h| h.0.y == 2. && h.0.h == 30. && h.0.w == 28.).count();
+        assert!(TOP == 8 && n == 9, "{n}");
+    }
+    #[test]
     fn sorting_hiding_and_moving() {
         let (tx, _rx) = std::sync::mpsc::channel();
         let (mut a, mut g) = (App::new(tx, true), Gfx::new().unwrap());
         for look in LOOKS {
             a.look = look.0;
+            a.style.on[3] = false;
             a.act(Act::PlanReset);
             a.after.clear();
             a.go(Mode::Open, 0.);

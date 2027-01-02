@@ -103,7 +103,7 @@ pub fn shape_at(p: f32, q: f32, rest: (f32, f32), open: (f32, f32)) -> (f32, f32
     (shut.0 + (open.0 - shut.0) * kw, shut.1 + (open.1 - shut.1) * kh, soft((p - 0.35) / 0.6), thin)
 }
 /// The contour: small hollow shoulders, short sides, round lower corners.
-fn contour(w: f32, h: f32) -> Vec<(f32, f32)> {
+pub(super) fn contour(w: f32, h: f32) -> Vec<(f32, f32)> {
     let (s, c) = (10f32.min(h * 0.45), 20f32.min(4. + h * 0.19).min(h * 0.5).min(w / 4.));
     let (l, rr) = (MID - w / 2., MID + w / 2.);
     let mut v = Vec::with_capacity(60);
@@ -635,13 +635,21 @@ impl App {
         let among = all.iter().any(|x| x.3) || open == Act::Calling(true);
         let more = all.len();
         all.extend([(FOUR, Act::Tab(Tab::More), "More", !among), (PHONES, Act::Calling(true), "Call", open == Act::Calling(true))]);
+        // With more of them they stand a little closer.
+        let step = if all.len() > 8 { 28. } else { 31.5 };
+        let said = self.tabs.said.clone().filter(|_| self.flashing()).map(|s| s.1);
+        // Some news is longer than the room beside them.
+        let free = B - said.as_ref().map_or(0., |s| g.across(s, 12.) + 12.).min(N);
         let mut name = None;
         for (i, (d, a, n, on)) in all.into_iter().enumerate() {
             // It comes at the end, so the others stay where they are.
             if i == more + 1 && self.call.is_none() {
                 continue;
             }
-            let (x, y, k) = (A + 9. + i as f32 * 31.5, 17., self.warm(&a));
+            let (x, y, k) = (A + 9. + i as f32 * step, 17., self.warm(&a));
+            if x + 10. > free {
+                continue;
+            }
             if on || k > 0. {
                 g.dot(x, y, 13., C::WHITE.a(if on { 0.16 } else { 0.08 * k }));
             }
@@ -653,13 +661,14 @@ impl App {
             if i == more && !self.notes.is_empty() {
                 g.dot(x + 8.5, y - 7.5, 2.6, self.app_colour(&self.notes[0]));
             }
-            hits.push((r(x - 15.5, 2., 31., 30.), a));
+            hits.push((r(x - step / 2., 2., step, 30.), a));
         }
         // The name of what the mouse is on, or something that was just done.
-        let said = self.tabs.said.clone().filter(|_| self.flashing()).map(|s| s.1);
         self.told = said.is_some() || name.is_some();
         if let Some(s) = said.or(name.map(String::from)) {
-            g.text(&s, r(A + 262., 7., N - 262., 20.), 12., false, Al::Right, C::WHITE.a(0.8));
+            let x = A + 9. + 9. * step + 18.;
+            let from = if free < B { A } else { x.min(A + 290.) };
+            g.text(&s, r(from, 7., B - from, 20.), 12., false, Al::Right, C::WHITE.a(0.8));
         }
     }
     /// A word at the top right that can be pressed.
@@ -774,7 +783,7 @@ impl App {
         g.icon(if s.playing { PAUSE } else { PLAY }, B - 48., by, 23. - 1.5 * self.pressed(&a), Self::white(), true);
         hits.push((r(B - 68., by - 20., 40., 40.), a));
         self.step_button(g, hits, NEXT, B - 5., by, Act::Next);
-        if self.sources.0.len() > 1 && !some {
+        if self.sources.0.len() > 1 && !some && self.plan.seen().len() < 7 {
             // The name of an icon stands in the same place.
             if !self.told {
                 self.source(g, hits, B - 92., 5.);
@@ -1026,7 +1035,7 @@ impl App {
     fn n_tasks(&mut self, g: &mut Gfx, hits: &mut Vec<(R, Act)>) {
         let (n, done) = (self.tabs.todo.len(), self.tabs.todo.iter().filter(|t| t.0).count());
         if done > 0 {
-            self.top_pill(g, hits, "Clear done", Act::TodoClear, false);
+            self.top_pill(g, hits, "Clear", Act::TodoClear, false);
         }
         g.text("Today", r(A, T + 2., 120., 22.), 15., true, Al::Left, Self::white());
         g.text(&if n == 0 { "Nothing yet".into() } else { format!("{done} of {n} done") }, r(B - 130., T + 3., 130., 20.), 12.5, false, Al::Right, C::WHITE.a(0.75));
@@ -1245,7 +1254,7 @@ impl App {
         if self.notes.is_empty() {
             return g.text(if self.quiet { "No new notifications. Quiet mode is on." } else { "No new notifications" }, r(A, T + 6., N, 34.), 12.5, false, Al::Left, C::WHITE.a(0.7));
         }
-        self.top_pill(g, hits, "Clear all", Act::Clear, false);
+        self.top_pill(g, hits, "Clear", Act::Clear, false);
         let view = r(X0, T + 2., WIDE, self.no.size.1.1 - T - 8.);
         let from = hits.len();
         let now = now_ms();
@@ -1484,7 +1493,7 @@ impl App {
         g.text(&format!("{:.0}%", c.vol * 100.), r(B - 40., low - 71., 40., 18.), 12., false, Al::Right, C::WHITE.a(0.75));
         self.call_buttons(g, hits, A, low - 42., N, 30., &c);
         // Whether who is there stays in sight over other programs.
-        self.top_pill(g, hits, "Always show", Act::Flag(9), self.style.on[9]);
+        self.top_pill(g, hits, "Always", Act::Flag(9), self.style.on[9]);
     }
 
     fn n_controls(&mut self, g: &mut Gfx, hits: &mut Vec<(R, Act)>) {
@@ -1733,7 +1742,7 @@ mod tests {
                     assert!(q.x >= X0 - 1. && q.x + q.w <= X0 + WIDE + 1. && q.y >= 0. && q.y + q.h <= h + 0.5, "{p:?} {x:?} {q:?} in {h}");
                 }
                 // The same icons are always in the same places.
-                assert!(a.hits.iter().any(|q| q.1 == Act::Tab(Tab::More) && (q.0.x - (A + 9. + 6. * 31.5 - 15.5)).abs() < 0.1));
+                assert!(a.hits.iter().any(|q| q.1 == Act::Tab(Tab::More) && (q.0.x - (A + 9. + 8. * 28. - 14.)).abs() < 0.1));
             }
             a.scroll = 0.;
         }

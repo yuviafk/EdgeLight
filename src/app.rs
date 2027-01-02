@@ -383,6 +383,7 @@ pub struct App {
     spot_at: R,
     sort_at: Vec<(plan::Item, f32)>,
     sort_view: (f32, f32),
+    sorting: plan::Sorting,
     hunt: seek::Hunt,
     hunt_view: f32,
     absent: strip::Absence,
@@ -400,7 +401,7 @@ impl App {
             look: first_look(), mode: Mode::Shut, tab: Tab::Notes, notes: vec![], allowed: false, packaged, song: None, song_seen: Instant::now(), vol: 0.5,
             accent: hsv(205., 0.42, 1.), cover: None, light: false, colours: HashMap::new(), signs: HashMap::new(), sound_at: [Instant::now(); 2], muted: std::fs::read_to_string(muted_file()).unwrap_or_default().lines().map(String::from).collect(), quiet: false, known: None, peek: None, later: vec![], hidden: false, tabs: tabs::Tabs::new(), wid: widgets::Widgets::new(),
             w: s(0.), h: s(30.), o: s(1.), b: s(0.), p: s(0.), by: CY, hits: vec![], over: None, down: None, drag: Drag::No, pop: None, pop_y: CY, want: None,
-            field: R::default(), peek_at: Instant::now(), typing: false, draft: false, scroll: 0., after: vec![], no: notch::Notch::new(), told: false, talking: vec![], field_of: 0, plan: plan::Plan::load(), catching: None, taken: [false; 4], spot_at: R::default(), sort_at: vec![], sort_view: (0., 0.), hunt: seek::Hunt::default(), hunt_view: 200., absent: strip::Absence::default(), sung: (String::new(), Instant::now()),
+            field: R::default(), peek_at: Instant::now(), typing: false, draft: false, scroll: 0., after: vec![], no: notch::Notch::new(), told: false, talking: vec![], field_of: 0, plan: plan::Plan::load(), catching: None, taken: [false; 4], spot_at: R::default(), sort_at: vec![], sort_view: (0., 0.), sorting: plan::Sorting::default(), hunt: seek::Hunt::default(), hunt_view: 200., absent: strip::Absence::default(), sung: (String::new(), Instant::now()),
         };
         if a.notched() {
             a.dark();
@@ -608,6 +609,9 @@ impl App {
     pub fn moving(&self) -> bool {
         if self.under() {
             return self.strip_moving();
+        }
+        if self.sorting.moving && self.mode == Mode::Open && self.tab == Tab::Plan {
+            return true;
         }
         if self.notched() {
             return self.notch_busy() || self.fading() || self.on_music() && (self.style.on[5] && self.tabs.arm.busy(0.12) || self.tabs.at.busy(0.3));
@@ -1186,7 +1190,10 @@ impl App {
                 self.drag = Drag::Spot;
                 self.pull_plan(Drag::Spot, x, y);
             }
-            Some(Act::Sort(i)) => self.drag = Drag::Sort(i),
+            Some(Act::Sort(i)) => {
+                self.drag = Drag::Sort(i);
+                self.take_row(i, y);
+            }
             Some(Act::Grab | Act::Body | Act::Peek) if !self.draft && !self.notched() => {
                 self.unpop();
                 self.by = y;
@@ -1680,9 +1687,9 @@ impl App {
         // A message slides out in the colour of its app.
         let own = self.peek.as_ref().filter(|n| self.mode == Mode::Peek && n.id != 0).map(|n| self.app_colour(n));
         if self.beside() && self.w.x < 17. {
+            // A call takes the place of the line.
             self.faces_beside(g, &mut hits);
-        }
-        if self.handled() {
+        } else if self.handled() {
             self.handle(g);
         } else if self.mode == Mode::Peek && self.look == Look::Float {
             let (w, h) = (self.w.x - 8., self.h.x);
@@ -1779,7 +1786,9 @@ impl App {
             g.unclip();
             g.fade = 1.;
         }
-        self.pieces(g);
+        if !self.beside() {
+            self.pieces(g);
+        }
         if self.pop.is_some() && self.mode == Mode::Open {
             self.popped(g, &mut hits);
         }

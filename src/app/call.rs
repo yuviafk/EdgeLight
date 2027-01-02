@@ -149,13 +149,9 @@ impl App {
     pub(super) fn faceless(c: &Call) -> bool {
         (c.mute || c.deaf) && !c.people.iter().any(|p| p.you)
     }
-    /// A face that also says whether its owner is muted or deafened. Where the
-    /// microphone and the headphones stand beside it, yours says nothing.
+    /// A face that also says whether its owner is muted or deafened.
     pub(super) fn face_of(&self, g: &mut Gfx, c: &Call, p: &crate::discord::Person, cx: f32, cy: f32, rad: f32) {
         self.face(g, &p.name, cx, cy, rad);
-        if p.you && self.sound_keys() {
-            return;
-        }
         // Your own state is known sooner from the buttons.
         let now = if p.you { sign(c.mute, c.deaf) } else { sign(p.mute, p.deaf) };
         let (was, k) = self.signs.get(&p.name).map_or((now, 1.), |s| (s.0, self.turned(s.1)));

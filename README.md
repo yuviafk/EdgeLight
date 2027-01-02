@@ -47,8 +47,9 @@ For Windows 10 (2004) and 11. It is an early version, mostly tested in a simulat
   open unseen, and closes it again after the call.
 - Who talks is seen from the ring that Discord draws: a small picture of that part of its window is
   looked at while you can see the people of the call here. It is not kept or sent.
+  Your own ring follows how loud your microphone is. Only the level is read, never the sound.
 - Photos of people in a call are cut out of Discord's window when they can be seen there, and kept
-  only on your computer, in `data/pals`.
+  only on your computer, in `data/people`.
 - Sender photos are read from Windows' own notification list on your computer.
 - These go over the internet: the song and artist to [LRCLIB](https://lrclib.net)
   for lyrics, your town to [Open-Meteo](https://open-meteo.com) for weather, and

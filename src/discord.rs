@@ -43,6 +43,8 @@ pub struct Person {
 pub static SHOWN: AtomicBool = AtomicBool::new(false);
 /// What a picture of somebody is kept under, before the name.
 pub const PAL: &str = "pal ";
+/// Where the photos are. Those in "pals" were sometimes of somebody else.
+const PEOPLE: &str = "people";
 #[derive(Clone, Debug)]
 pub enum Do {
     Mute,
@@ -66,11 +68,17 @@ struct Buttons {
     /// Everything of the call at the lower left, and how high its buttons are.
     panel: Option<(Thing, i32)>,
 }
-/// Muted and deafened. Discord knows it, and what it said last holds, also while
-/// its buttons are looked for again. Windows knows only of its own switches, so it
-/// is asked where nothing was heard of Discord for long.
-fn who_knows(discord: (bool, bool), windows: (bool, bool), buttons: bool, secs: Option<u64>) -> (bool, bool) {
-    if buttons && secs.is_some() || secs.is_some_and(|s| s < 15) { discord } else { windows }
+/// Muted and deafened. What Discord said last holds for the whole call, also while
+/// a stream or another page hides its buttons. Windows knows only of its own
+/// switches, so it is asked where Discord never said anything.
+fn who_knows(discord: (bool, bool), windows: (bool, bool), said: bool) -> (bool, bool) {
+    if said { discord } else { windows }
+}
+/// A stream that fills the screen has only a few buttons: one that mutes, but
+/// none that deafens. Whoever can be heard is not deafened either.
+fn half(v: &[(String, Option<bool>)], was: (bool, bool)) -> Option<(bool, bool)> {
+    let on = v.iter().find(|b| named(&b.0, MUTE)).map(|b| is_on(&b.0, b.1))?;
+    Some((on, was.1 && on))
 }
 /// How often a name must be missed before somebody is gone: for half a second,
 /// however quick the looks are.
@@ -216,6 +224,40 @@ fn moves(was: &mut Vec<String>, missed: &mut HashMap<String, u32>, now: &[String
     missed.retain(|n, _| !left.contains(n));
     (joined, left)
 }
+/// Tells a voice from the noise of a room, by how loud the microphone is.
+#[derive(Default)]
+struct Voice {
+    /// How loud it is when nobody speaks; it learns that slowly.
+    floor: f32,
+    /// When a voice was last heard.
+    last: Option<Instant>,
+    /// For the log: the loudest so far, how often it was asked, what was told.
+    most: f32,
+    asked: u32,
+    told: u8,
+}
+impl Voice {
+    fn hear(&mut self, peak: f32, now: Instant) -> bool {
+        let peak = if peak.is_finite() { peak } else { 0. };
+        (self.most, self.asked) = (self.most.max(peak), self.asked.saturating_add(1));
+        let over = peak > (self.floor * 3.5).max(0.012);
+        // Down at once and up slowly, so a long sentence is not taken for noise.
+        self.floor = (self.floor + (peak - self.floor) * if peak < self.floor { 0.3 } else { 0.004 }).min(0.06);
+        if over {
+            self.last = Some(now);
+        }
+        // Between two words it is quiet for a moment.
+        self.last.is_some_and(|t| now.saturating_duration_since(t).as_millis() < 420)
+    }
+    fn say(&mut self, mics: usize) -> Option<String> {
+        let now = if self.last.is_some() { 1 } else if self.asked == 1200 { 2 } else { return None };
+        if self.told & now != 0 {
+            return None;
+        }
+        self.told |= now;
+        Some(format!("discord: your voice: {}; loudest {:.3}, quiet {:.3}, {mics} meters", if now == 1 { "heard" } else { "not heard yet" }, self.most, self.floor))
+    }
+}
 /// Who muted or deafened themselves since the last look, or the other way round.
 fn changes(was: &[Person], now: &[Person]) -> Vec<(String, &'static str)> {
     now.iter().filter(|p| !p.you).filter_map(|p| {
@@ -270,6 +312,11 @@ fn circle(p: &Pix, at: [i32; 4], dx: f32, dy: f32) -> Option<(i32, usize)> {
 /// `tiles` are the names in the open call, which do.
 fn together(panel: Option<&[Person]>, row: Option<&Row>, tiles: &[String], me: &mut Option<String>, hush: (bool, bool)) -> (Vec<Person>, usize) {
     let mut v = panel.unwrap_or_default().to_vec();
+    // Somebody who came a moment ago stands in one list before the other and was
+    // taken for you then: the panel never has you, and a full list always does.
+    if me.as_ref().is_some_and(|m| v.iter().any(|p| same(&p.name, m, false)) || row.is_some_and(|r| r.who.len() == r.all && !r.who.iter().any(|n| same(n, m, false)))) {
+        *me = None;
+    }
     if let Some(r) = row {
         // The list and the pictures have the plain name, so that is used. Where
         // everybody is listed, names that only begin alike are one person too.
@@ -316,7 +363,7 @@ fn face_file(name: &str) -> std::path::PathBuf {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
     name.hash(&mut h);
-    crate::data_dir().join("pals").join(format!("{:x}.pix", h.finish()))
+    crate::data_dir().join(PEOPLE).join(format!("{:x}.pix", h.finish()))
 }
 fn save_face(name: &str, p: &Pix) {
     let f = face_file(name);
@@ -333,6 +380,10 @@ fn load_face(name: &str) -> Option<Pix> {
     let b = std::fs::read(face_file(name)).ok()?;
     let w = u32::from_le_bytes(b.get(..4)?.try_into().ok()?);
     (w > 0 && w < 400 && b.len() == 4 + (w * w * 4) as usize).then(|| Pix { w, h: w, px: b[4..].to_vec() })
+}
+/// Whether two pictures show the same; a ring or a letter may differ.
+fn alike(a: &Pix, b: &Pix) -> bool {
+    a.w == b.w && a.h == b.h && a.px.iter().zip(&b.px).map(|(x, y)| u64::from(x.abs_diff(*y))).sum::<u64>() < a.px.len() as u64 * 7
 }
 /// A square out of a picture, or none when it is not all there or empty.
 fn cut(p: &Pix, x: i32, y: i32, w: i32) -> Option<Pix> {
@@ -356,7 +407,14 @@ impl Buttons {
                 let all: Vec<_> = v.iter().filter(|b| named(&b.name, n)).collect();
                 all.iter().find(|b| hand::is_switch(&b.thing)).or(all.first()).map(|b| b.thing.clone())
             };
-            if let (Some(mute), Some(deaf)) = (get(MUTE), get(DEAF)) {
+            if let (Some(mut mute), Some(deaf)) = (get(MUTE), get(DEAF)) {
+                // The one beside the button that deafens: the other belongs to
+                // the bar of the open call, which comes and goes.
+                if let Some(at) = v.iter().find(|b| named(&b.name, DEAF) && b.at[3] > 0).map(|b| b.at) {
+                    if let Some(b) = v.iter().filter(|b| named(&b.name, MUTE) && b.at[3] > 0).min_by_key(|b| (b.at[1] - at[1]).abs() * 4 + (b.at[0] - at[0]).abs()) {
+                        mute = b.thing.clone();
+                    }
+                }
                 let leaves: Vec<_> = v.iter().filter(|b| named(&b.name, LEAVE)).collect();
                 let near = leaves.iter().filter_map(|b| h.up_to(&b.thing, |s| named(s, DEAF)).map(|(n, e)| (n, e, b))).min_by_key(|x| x.0);
                 let panel = near.as_ref().map(|(_, e, b)| (e.clone(), b.at[3]));
@@ -415,8 +473,9 @@ struct State {
     stood: Option<(Instant, system::Place)>,
     /// Who was muted or deafened at the last look, as the panel tells it.
     how: Vec<Person>,
-    /// What you are called on this server.
+    /// What you are called on this server, and what it may be and for how many looks.
     me: Option<String>,
+    guess: Option<(String, u32)>,
     /// Your name and where your picture is, as they stand at the lower left.
     own: (Option<String>, Option<[i32; 4]>),
     /// Whose small picture is shown until there is a better one, and the server
@@ -429,6 +488,11 @@ struct State {
     /// were last looked for, and how often in vain.
     faces: HashMap<String, bool>,
     face_at: (Option<Instant>, u32),
+    /// When the large ones were last looked at again: one may have had a sign on it.
+    face_again: Option<Instant>,
+    /// Pictures seen once, and where. When somebody comes or goes all of them move,
+    /// so one counts only when it is the same at the same place a moment later.
+    once: HashMap<String, ([i32; 4], Pix)>,
     told_row: bool,
     /// The microphone was muted from here, so it is given back from here.
     mine: bool,
@@ -445,6 +509,7 @@ struct State {
     cost: f32,
     looks: u32,
     told_cost: bool,
+    voice: Voice,
     /// Since when its window is open unseen, and when Discord was asked to open it.
     unseen: Option<Instant>,
     asked: Option<Instant>,
@@ -454,6 +519,8 @@ struct State {
     spots: Vec<(String, [i32; 4])>,
     /// How loud Discord's own sound is.
     meters: Vec<IAudioMeterInformation>,
+    /// The same of the microphones it listens to.
+    mics: Vec<IAudioMeterInformation>,
     loud: Option<Instant>,
     /// Pictures in a row without any ring, though there was sound.
     vain: u32,
@@ -494,7 +561,8 @@ pub fn run(hwnd: isize, rx: &Receiver<Do>) {
     }
     // Of the version that had to be linked.
     let _ = std::fs::remove_file(crate::data_dir().join("discord.key"));
-    let mut s = State { hwnd, hand: None, buttons: None, sought: (0, Instant::now()), at: Default::default(), row: None, row_at: None, people: (vec![], 0), others: None, tiles: vec![], tiles_at: None, missed: HashMap::new(), stood: None, how: vec![], me: None, own: (None, None), small: Default::default(), crest: String::new(), began: None, faces: HashMap::new(), face_at: (None, 0), told_row: false, mine: false, heard: None, vol: 1., hush: (false, false), looked: None, who: HashMap::new(), told: None, window: None, cost: 5., looks: 0, told_cost: false, unseen: None, asked: None, must_ask: false, spots_all: vec![], spots: vec![], meters: vec![], loud: None, vain: 0, talking: vec![], eye: (None, 15., 0, false), silent: 0, cannot: false, read_at: None, odd: None, no_panel: None, few: None, full: 40., sign: (None, None), gap: (0, None) };
+    let _ = std::fs::remove_dir_all(crate::data_dir().join("pals"));
+    let mut s = State { hwnd, hand: None, buttons: None, sought: (0, Instant::now()), at: Default::default(), row: None, row_at: None, people: (vec![], 0), others: None, tiles: vec![], tiles_at: None, missed: HashMap::new(), stood: None, how: vec![], me: None, guess: None, own: (None, None), small: Default::default(), crest: String::new(), began: None, faces: HashMap::new(), face_at: (None, 0), face_again: None, once: HashMap::new(), told_row: false, mine: false, heard: None, vol: 1., hush: (false, false), looked: None, who: HashMap::new(), told: None, window: None, cost: 5., looks: 0, told_cost: false, voice: Voice::default(), unseen: None, asked: None, must_ask: false, spots_all: vec![], spots: vec![], meters: vec![], mics: vec![], loud: None, vain: 0, talking: vec![], eye: (None, 15., 0, false), silent: 0, cannot: false, read_at: None, odd: None, no_panel: None, few: None, full: 40., sign: (None, None), gap: (0, None) };
     // In case this program was stopped in the middle of a call.
     put_right();
     loop {
@@ -536,6 +604,30 @@ pub fn run(hwnd: isize, rx: &Receiver<Do>) {
 
 impl State {
     /// Discord's own streams, of microphones or of speakers.
+    /// How loud the microphones are that Discord uses now: what it gets from
+    /// each, and each one itself, as not every driver tells both.
+    fn open_mics(&mut self) -> Result<Vec<IAudioMeterInformation>> {
+        let mut v = vec![];
+        unsafe {
+            let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let all = e.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+            for i in 0..all.GetCount()? {
+                let Ok(d) = all.Item(i) else { continue };
+                let Ok(list) = d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).and_then(|m| m.GetSessionEnumerator()) else { continue };
+                let n = v.len();
+                for j in 0..list.GetCount().unwrap_or(0) {
+                    let Ok(s) = list.GetSession(j).and_then(|s| s.cast::<IAudioSessionControl2>()) else { continue };
+                    if s.GetState().is_ok_and(|s| s == AudioSessionStateActive) && s.GetProcessId().is_ok_and(|id| self.who.get(&id) == Some(&true)) {
+                        v.extend(s.cast::<IAudioMeterInformation>());
+                    }
+                }
+                if v.len() > n {
+                    v.extend(d.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None));
+                }
+            }
+        }
+        Ok(v)
+    }
     fn streams(&mut self, mic: bool) -> Result<Vec<(bool, ISimpleAudioVolume)>> {
         let (mut v, hwnd) = (vec![], self.hwnd);
         unsafe {
@@ -564,7 +656,7 @@ impl State {
             self.loud = Some(Instant::now());
         }
         // Between two words it is quiet for a moment.
-        let now = if !wanted || self.loud.is_none_or(|t| t.elapsed().as_millis() as u64 > (pace(self.cost) * 2).max(450)) {
+        let mut now = if !wanted || self.loud.is_none_or(|t| t.elapsed().as_millis() as u64 > (pace(self.cost) * 2).max(450)) {
             vec![]
         } else if self.eye.0.is_some_and(|t| t.elapsed().as_secs_f32() * 1000. < (self.eye.1 * 15.).max(160.)) {
             // Until the next look at least nobody who has muted or left.
@@ -572,6 +664,19 @@ impl State {
         } else {
             self.look_who()
         };
+        // Your own voice comes from the microphone that Discord listens to.
+        // shortcut: with push to talk it also shows when the key is not held.
+        if let (Some(you), true, false) = (self.people.0.iter().find(|p| p.you).map(|p| p.name.clone()), SHOWN.load(Relaxed), self.hush.0 || self.hush.1) {
+            let peak = self.mics.iter().filter_map(|m| unsafe { m.GetPeakValue() }.ok()).fold(0., f32::max);
+            if self.voice.hear(peak, Instant::now()) {
+                now.push(you);
+            }
+            if let Some(s) = self.voice.say(self.mics.len()) {
+                log(&s);
+            }
+        } else {
+            self.voice.last = None;
+        }
         if now != self.talking {
             self.talking.clone_from(&now);
             post(self.hwnd, Msg::Talk(now));
@@ -685,9 +790,11 @@ impl State {
             (self.buttons, self.sought.0, self.at, self.read_at) = (None, 0, Default::default(), None);
             self.elsewhere();
             self.faces.clear();
+            self.once.clear();
             self.small.clear();
             self.crest.clear();
             self.meters.clear();
+            self.mics.clear();
             self.eye.2 = 0;
             self.cannot = false;
             // Numbers are used again for other programs.
@@ -698,6 +805,7 @@ impl State {
         system::keep_awake(true);
         let out = self.streams(false).unwrap_or_default();
         self.meters = out.iter().filter(|o| o.0).filter_map(|o| o.1.cast().ok()).collect();
+        self.mics = self.open_mics().unwrap_or_default();
         let mut windows = (system::mic_muted(), false);
         if let Some((_, v)) = out.iter().find(|o| o.0).or(out.first()) {
             unsafe {
@@ -705,7 +813,7 @@ impl State {
                 windows.1 = v.GetMute().is_ok_and(|m| m.as_bool());
             }
         }
-        self.hush = who_knows(self.hush, windows, self.buttons.is_some(), self.read_at.map(|t| t.elapsed().as_secs()));
+        self.hush = who_knows(self.hush, windows, self.read_at.is_some());
         self.watch();
     }
     /// Nothing is known of the channel, except when it was seen before.
@@ -729,7 +837,11 @@ impl State {
             let sign = h.sign(self.few.as_ref().unwrap_or(panel)).ok();
             let same = sign.is_some() && sign == self.sign.0 && self.missed.is_empty();
             if same && self.sign.1.is_some_and(|t| t.elapsed().as_millis() < 600) {
-                return;
+                // You may have muted in Discord itself, which the others' part does not tell.
+                if let Some((m, d, _)) = self.buttons.as_ref().and_then(|b| b.read().ok()) {
+                    self.now_hushed((m, d), "its buttons");
+                    return;
+                }
             }
             if !same {
                 self.few = None;
@@ -764,6 +876,37 @@ impl State {
             }
         }
     }
+    fn now_hushed(&mut self, now: (bool, bool), by: &str) {
+        if now != self.hush || self.read_at.is_none() {
+            log(&format!("discord: muted {}, deafened {}, by {by}", now.0, now.1));
+        }
+        (self.hush, self.read_at) = (now, Some(Instant::now()));
+    }
+    /// Mutes with the one button that a stream has. False when it is not there.
+    fn press_half(&mut self) -> bool {
+        let Some(h) = &self.hand else { return false };
+        let all = system::windows_of(|id| exe_is_discord(id).is_some()).into_iter().flat_map(|w| h.all(w, hand::BUTTONS).unwrap_or_default());
+        let done = self.heard.is_some() && all.into_iter().find(|b| named(&b.0, MUTE)).is_some_and(|b| hand::press(&b.1).is_ok());
+        if done {
+            std::thread::sleep(Duration::from_millis(120));
+            self.look_at_half();
+            self.told = None;
+        }
+        done
+    }
+    fn look_at_half(&mut self) {
+        // Windows has muted for Discord, which does not know of it.
+        let Some(h) = self.hand.as_ref().filter(|_| !self.mine) else { return };
+        for w in system::windows_of(|id| exe_is_discord(id).is_some()) {
+            let v: Vec<_> = h.all(w, hand::BUTTONS).unwrap_or_default().into_iter().filter(|b| named(&b.0, MUTE)).filter_map(|b| hand::state(&b.1).ok()).collect();
+            if let Some(now) = half(&v, self.hush) {
+                self.now_hushed(now, "the stream's button");
+                // It is there only for a moment, so it is looked for often.
+                self.sought.0 = 1;
+                return;
+            }
+        }
+    }
     fn look_at_all(&mut self) {
         let mut now = self.buttons.as_ref().and_then(|b| b.read().ok());
         let (n, at) = self.sought;
@@ -789,10 +932,12 @@ impl State {
         }
         let Some((mute, deaf, at)) = now else {
             self.buttons = None;
+            if self.sought.1.elapsed().as_millis() < 20 {
+                self.look_at_half();
+            }
             return;
         };
-        self.hush = (mute, deaf);
-        self.read_at = Some(Instant::now());
+        self.now_hushed((mute, deaf), "its buttons");
         // While Discord shows another page its words may be gone for a moment.
         if at.0.is_empty() && !self.at.0.is_empty() && self.odd.get_or_insert_with(Instant::now).elapsed().as_secs() < 6 {
             (self.buttons, self.sought) = (None, (1, Instant::now()));
@@ -877,7 +1022,17 @@ impl State {
             self.tiles.sort();
             self.tiles.dedup();
         }
-        let now = together(panel.as_deref(), line.as_ref(), if short { &self.tiles } else { &[] }, &mut self.me, self.hush);
+        let mut me = self.me.clone();
+        let now = together(panel.as_deref(), line.as_ref(), if short { &self.tiles } else { &[] }, &mut me, self.hush);
+        // Kept only when it is the same for some looks in a row.
+        self.guess = match (&me, self.guess.take()) {
+            (Some(m), Some((g, n))) if g == *m => Some((g, n + 1)),
+            (Some(m), _) => Some((m.clone(), 0)),
+            _ => None,
+        };
+        if me.is_none() || self.guess.as_ref().is_some_and(|g| g.1 >= 4) {
+            self.me = me;
+        }
         // Each of the two lists is only compared with itself.
         let by_panel = panel.is_some();
         if by_panel {
@@ -940,6 +1095,10 @@ impl State {
                 }
             }
         }
+        if self.face_again.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+            self.face_again = Some(Instant::now());
+            self.faces.values_mut().for_each(|f| *f = false);
+        }
         let wanted: Vec<String> = v.iter().filter(|p| self.faces.get(&p.name) == Some(&false)).map(|p| p.name.clone()).collect();
         let server = Some(self.at.1.clone()).filter(|s| !s.is_empty() && *s != self.crest);
         if let Some(x) = server.as_ref().filter(|s| !self.small.contains(&of_server(s))).and_then(|s| load_face(&of_server(s)).map(|x| (s, x))) {
@@ -947,7 +1106,9 @@ impl State {
             post(self.hwnd, Msg::Logo(format!("{PAL}{}", of_server(x.0)), x.1));
         }
         let (at, n) = self.face_at;
-        if wanted.is_empty() && server.is_none() || at.is_some_and(|t| t.elapsed().as_secs() < (3u64 << n.min(4)).min(40)) {
+        // A search or a chat that a reply opens may cover them.
+        let wait = if !self.once.is_empty() && n < 8 { 700 } else { (3000u128 << n.min(4)).min(40_000) };
+        if wanted.is_empty() && server.is_none() || at.is_some_and(|t| t.elapsed().as_millis() < wait) || crate::reply::BUSY.load(Relaxed) {
             return;
         }
         self.face_at = (Some(Instant::now()), n + 1);
@@ -961,7 +1122,7 @@ impl State {
             let row = all.iter().find(|p| p.kind != hand::IMAGE && p.name.contains("(direct message)") && same(&clean(p.name.split(" (direct message)").next().unwrap_or("").rsplit(", ").next().unwrap_or("")), n, false))?;
             all.iter().filter(|p| square(p, 24) && p.at[1] >= row.at[1] - 2 && p.at[1] + p.at[3] <= row.at[1] + row.at[3] + 2 && p.at[0] >= row.at[0] - 2 && p.at[0] < row.at[0] + row.at[2] / 3).max_by_key(|p| p.at[2]).map(|p| p.at)
         };
-        let mut best: Vec<(String, [i32; 4], bool)> = wanted.iter().filter_map(|n| large(n).map(|at| (n.clone(), at, true)).or_else(|| listed(n).map(|at| (n.clone(), at, true)))).collect();
+        let mut best: Vec<(String, [i32; 4], bool)> = wanted.iter().filter_map(|n| large(n).map(|at| (n.clone(), at, true)).or_else(|| listed(n).filter(|_| !self.small.contains(n)).map(|at| (n.clone(), at, false)))).collect();
         // The servers stand in a column at the very left.
         let (left, _) = system::corner(w);
         if let Some(s) = &server {
@@ -983,11 +1144,16 @@ impl State {
             return;
         }
         let Some((x, y, pic)) = system::picture(w) else { return };
+        let mut before = std::mem::take(&mut self.once);
         for (n, at, good) in best {
             let Some(f) = cut(&pic, at[0] - x, at[1] - y, at[2].min(at[3])) else { continue };
             let crest = server.as_ref().is_some_and(|s| n == of_server(s));
             if crest && labelled(&f) {
                 // Covered by "NEW" for now.
+                continue;
+            }
+            if !before.remove(&n).is_some_and(|(was, p)| was == at && alike(&p, &f)) {
+                self.once.insert(n, (at, f));
                 continue;
             }
             if good {
@@ -1062,7 +1228,7 @@ impl State {
                     let _ = unsafe { s.SetMasterVolume(v.clamp(0., 1.), std::ptr::null()) };
                 }
             }
-            Do::Mute if self.press(|b| Some(&b.mute), true) => {}
+            Do::Mute if self.press(|b| Some(&b.mute), true) || !self.mine && self.press_half() => {}
             Do::Deafen if self.press(|b| Some(&b.deaf), true) => {}
             // Where its buttons cannot be seen Windows does it: the microphone
             // for all programs, and the sound of Discord alone.
@@ -1197,6 +1363,13 @@ mod tests {
         // The ring goes to the name that is shown.
         let (v, _) = together(Some(&[named_person("A", true, false, false), named_person("Nova | live", false, false, false)]), Some(&r(&["Nova", "A", "mira"], 3)), &[], &mut None, (false, false));
         assert_eq!(who_could_talk(&v, vec![[1; 4], [2; 4]]), [("Nova".to_string(), [2; 4])]);
+        // Theo came and was taken for you; once the lists agree you are there once.
+        let mut me = Some("Theo".to_string());
+        let (v, _) = together(Some(&z), Some(&r(&["Nova", "mira"], 2)), &[], &mut me, (true, true));
+        assert!(v.len() == 2 && v[1] == named_person("mira", true, true, true) && me.as_deref() == Some("mira"));
+        let mut me = Some("Nova".to_string());
+        together(Some(&z), None, &[], &mut me, (false, false));
+        assert!(me.is_none());
         // Only the list, without the panel.
         let (v, n) = together(None, Some(&r(&["A", "B"], 2)), &[], &mut None, (false, false));
         assert!(v.len() == 2 && n == 0);
@@ -1287,12 +1460,41 @@ mod tests {
         }
     }
     #[test]
+    fn your_voice_is_told_from_noise() {
+        let (t, mut v) = (Instant::now(), Voice::default());
+        let at = |i: u64| t + std::time::Duration::from_millis(i * 50);
+        // A fan, for a minute.
+        let fan = |i: u64| 0.02 + (i % 7) as f32 * 0.0015;
+        let noisy = (0..1200).filter(|i| v.hear(fan(*i), at(*i))).count();
+        assert!(noisy < 400 && !v.hear(fan(3), at(1201)), "{noisy}");
+        // A sentence of ten seconds, with gaps between the words, over that fan.
+        assert!((1202..1402).all(|i| v.hear(if i % 8 < 5 { 0.16 } else { fan(i) }, at(i))));
+        assert!(!v.hear(fan(1), at(1420)));
+        // A quiet room and a soft voice.
+        let mut v = Voice::default();
+        assert!(!v.hear(0.001, t) && v.hear(0.03, at(1)) && !v.hear(f32::NAN, at(20)));
+    }
+    #[test]
+    fn a_photo_counts_only_when_it_stays() {
+        let pic = |f: &dyn Fn(u32) -> u8| Pix { w: 40, h: 40, px: (0..40 * 40 * 4).map(f).collect() };
+        let (a, moved) = (pic(&|i| (i % 251) as u8), pic(&|i| ((i + 800) % 251) as u8));
+        assert!(alike(&a, &a) && !alike(&a, &moved));
+        // A green ring around it while it talks is still the same photo.
+        let ring = pic(&|i| if i % 160 < 6 { 90 } else { (i % 251) as u8 });
+        assert!(alike(&a, &ring) && !alike(&a, &Pix { w: 20, h: 80, px: a.px.clone() }));
+    }
+    #[test]
     fn muted_stays_muted() {
         let (muted, open) = ((true, true), (false, false));
-        // Every second Windows says something else; it must not be seen for a moment.
-        assert!(who_knows(muted, open, true, Some(0)) == muted && who_knows(muted, open, true, Some(99)) == muted);
-        assert!(who_knows(muted, open, false, Some(3)) == muted, "its buttons are looked for again");
-        assert!(who_knows(muted, open, false, Some(20)) == open && who_knows(open, muted, false, None) == muted && who_knows(open, muted, true, None) == muted);
+        // While you are deafened in Discord, Windows says that nothing is muted.
+        assert!(who_knows(muted, open, true) == muted && who_knows(open, muted, true) == open);
+        assert!(who_knows(muted, open, false) == open && who_knows(open, muted, false) == muted);
+        // Over a stream there is only the one button, and it comes and goes.
+        let b = |n: &str, on| (n.to_string(), on);
+        assert_eq!(half(&[b("Turn On Camera", None), b("Unmute", None)], open), Some((true, false)));
+        assert_eq!(half(&[b("Mute", Some(true))], muted), Some(muted));
+        assert_eq!(half(&[b("Mute", Some(false))], muted), Some(open));
+        assert_eq!(half(&[b("Share Your Screen", None)], muted), None);
     }
     #[test]
     fn looks_are_quick_but_cost_little() {
@@ -1346,7 +1548,7 @@ mod tests {
         assert!(cut(&p, 3, 0, 2).is_none() && cut(&p, -1, 0, 2).is_none() && cut(&Pix { w: 2, h: 2, px: vec![0; 16] }, 0, 0, 2).is_none());
         save_face("Riya / x", &cut(&p, 0, 0, 3).unwrap());
         assert!(load_face("Riya / x").is_some_and(|f| f.w == 3) && load_face("nobody").is_none());
-        let _ = std::fs::remove_dir_all(crate::data_dir().join("pals"));
+        let _ = std::fs::remove_dir_all(crate::data_dir().join(PEOPLE));
     }
     /// Presses a real button in a real window.
     #[test]

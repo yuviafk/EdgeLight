@@ -1,6 +1,6 @@
 [package]
 name = "edgelight"
-version = "2.12.1"
+version = "2.13.3"
 edition = "2021"
 
 [features]
