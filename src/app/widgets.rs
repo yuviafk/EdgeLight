@@ -5,60 +5,60 @@ use super::*;
 use crate::net::Weather;
 use crate::worker::{local_ms, Local};
 
-const MIN: i64 = 60_000;
-const DAY: i64 = 86_400_000;
-const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+pub(super) const MIN: i64 = 60_000;
+pub(super) const DAY: i64 = 86_400_000;
+pub(super) const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+pub(super) const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 
 #[derive(Clone, Copy)]
 pub struct Timer {
-    total: i64,
+    pub(super) total: i64,
     /// When it rings, or how much is left while it is paused.
-    end: i64,
-    paused: bool,
+    pub(super) end: i64,
+    pub(super) paused: bool,
 }
 #[derive(Default)]
 pub struct Watch {
-    since: Option<Instant>,
-    before: f64,
-    laps: Vec<f64>,
+    pub(super) since: Option<Instant>,
+    pub(super) before: f64,
+    pub(super) laps: Vec<f64>,
 }
 impl Watch {
-    fn now(&self) -> f64 {
+    pub(super) fn now(&self) -> f64 {
         self.before + self.since.map_or(0., |s| s.elapsed().as_secs_f64())
     }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rem {
-    ms: i64,
+    pub(super) ms: i64,
     /// Without a time it is only a note on that day.
-    timed: bool,
-    rung: bool,
-    text: String,
+    pub(super) timed: bool,
+    pub(super) rung: bool,
+    pub(super) text: String,
 }
 
 pub struct Widgets {
-    timer: Option<Timer>,
-    watch: Watch,
-    rems: Vec<Rem>,
-    day: i64,
+    pub(super) timer: Option<Timer>,
+    pub(super) watch: Watch,
+    pub(super) rems: Vec<Rem>,
+    pub(super) day: i64,
     /// Year times twelve plus month.
-    month: i64,
-    local: Local,
+    pub(super) month: i64,
+    pub(super) local: Local,
     pub sky: Sky,
     /// How long the next timer is, in minutes.
-    pick: u32,
+    pub(super) pick: u32,
     pub focus: Focus,
     /// The next days stand in the weather instead of today.
-    ahead: bool,
+    pub(super) ahead: bool,
 }
 /// Some time for one thing, and then a break.
 pub struct Focus {
-    min: u32,
-    rest: bool,
-    clock: Option<Timer>,
+    pub(super) min: u32,
+    pub(super) rest: bool,
+    pub(super) clock: Option<Timer>,
     pub task: Option<String>,
-    silent: bool,
+    pub(super) silent: bool,
     /// Messages that came in quietly.
     pub held: u32,
 }
@@ -86,12 +86,12 @@ impl Widgets {
         let s: String = self.rems.iter().map(|r| format!("{}\t{}\t{}\t{}\n", r.ms, u8::from(r.timed), u8::from(r.rung), r.text)).collect();
         tabs::save(&file(), &s);
     }
-    fn show(&mut self, day: i64) {
+    pub(super) fn show(&mut self, day: i64) {
         self.day = day;
         let (y, m, _) = civil(day);
         self.month = y * 12 + m - 1;
     }
-    fn on(&self, day: i64) -> impl Iterator<Item = (usize, &Rem)> {
+    pub(super) fn on(&self, day: i64) -> impl Iterator<Item = (usize, &Rem)> {
         self.rems.iter().enumerate().filter(move |(_, r)| r.ms.div_euclid(DAY) == day)
     }
 }
@@ -101,13 +101,13 @@ fn read(l: &str) -> Option<Rem> {
 }
 
 /// Days since 1970 of a date, and back.
-fn days(y: i64, m: i64, d: i64) -> i64 {
+pub(super) fn days(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let e = y.div_euclid(400);
     let (yoe, doy) = (y - e * 400, (153 * ((m + 9) % 12) + 2) / 5 + d - 1);
     e * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
 }
-fn civil(z: i64) -> (i64, i64, i64) {
+pub(super) fn civil(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let e = z.div_euclid(146_097);
     let doe = z - e * 146_097;
@@ -118,7 +118,7 @@ fn civil(z: i64) -> (i64, i64, i64) {
     (yoe + e * 400 + i64::from(m <= 2), m, doy - (153 * mp + 2) / 5 + 1)
 }
 /// Monday is 0.
-fn weekday(d: i64) -> i64 {
+pub(super) fn weekday(d: i64) -> i64 {
     (d + 3).rem_euclid(7)
 }
 
@@ -169,10 +169,10 @@ fn reminder(s: &str, day: i64, now: i64) -> Rem {
 }
 
 /// 125 seconds are "2:05".
-fn span(s: i64) -> String {
+pub(super) fn span(s: i64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
-fn tenths(s: f64) -> String {
+pub(super) fn tenths(s: f64) -> String {
     format!("{}.{}", span(s as i64), (s * 10.) as i64 % 10)
 }
 
@@ -249,6 +249,11 @@ impl App {
         } else {
             return false;
         };
+        // In the notch this may not take the place of what was open.
+        self.remember();
+        if tab == Tab::Clock {
+            self.no.face = if who == "Time’s up" { notch::Face::Timer } else { notch::Face::Focus };
+        }
         self.after.push(After::Ring);
         // Heard at once; seen when nothing half written is in the way.
         if self.draft || self.hidden || self.mode == Mode::Peek {
@@ -597,7 +602,7 @@ impl App {
 const REM: f32 = 31.;
 
 /// Digits made of dots, like those on a station board.
-fn dots(g: &mut Gfx, s: &str, cx: f32, cy: f32, step: f32, c: C) {
+pub(super) fn dots(g: &mut Gfx, s: &str, cx: f32, cy: f32, step: f32, c: C) {
     const D: [[u8; 9]; 10] = [
         [0b011110, 0b100001, 0b100001, 0b100001, 0b100001, 0b100001, 0b100001, 0b100001, 0b011110],
         [0b001000, 0b011000, 0b101000, 0b001000, 0b001000, 0b001000, 0b001000, 0b001000, 0b111110],
@@ -610,7 +615,7 @@ fn dots(g: &mut Gfx, s: &str, cx: f32, cy: f32, step: f32, c: C) {
         [0b011110, 0b100001, 0b100001, 0b100001, 0b011110, 0b100001, 0b100001, 0b100001, 0b011110],
         [0b011110, 0b100001, 0b100001, 0b100001, 0b011111, 0b000001, 0b000001, 0b100001, 0b011110],
     ];
-    let wide = |c: char| if c == ':' { 3. } else { 7.4 };
+    let wide = |c: char| if c == ':' || c == '.' { 3. } else { 7.4 };
     let all: f32 = s.chars().map(wide).sum::<f32>() - 2.4;
     let mut x = cx - all * step / 2. + step / 2.;
     let y = cy - 4. * step;
@@ -621,6 +626,8 @@ fn dots(g: &mut Gfx, s: &str, cx: f32, cy: f32, step: f32, c: C) {
                     g.dot(x + i as f32 * step, y + j as f32 * step, step * 0.43, c);
                 }
             }
+        } else if ch == '.' {
+            g.dot(x + step * 0.1, y + 7.9 * step, step * 0.55, c);
         } else {
             for j in [2.5, 5.5] {
                 g.dot(x + step * 0.1, y + j * step, step * 0.55, c);
@@ -631,7 +638,7 @@ fn dots(g: &mut Gfx, s: &str, cx: f32, cy: f32, step: f32, c: C) {
 }
 
 /// Words and a picture for the numbers weather services use (WMO).
-fn sky(code: i64, day: bool) -> (&'static str, &'static str) {
+pub(super) fn sky(code: i64, day: bool) -> (&'static str, &'static str) {
     match code {
         0 => ("Clear", if day { SUN } else { MOON }),
         1 | 2 => ("Partly cloudy", if day { SUN } else { MOON }),

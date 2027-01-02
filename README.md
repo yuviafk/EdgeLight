@@ -1,20 +1,28 @@
 # Edge light
 
-A small line on the right edge of a Windows screen that pulls open into a
-panel. Made in Rust, drawn by Windows itself, with no browser inside.
+A small black notch at the top of a Windows screen that opens when the mouse
+waits there, or a line on the right edge that pulls open into a panel. Made in Rust, drawn by Windows itself, with no browser inside.
 
-![Music in two shapes, a Discord call and the running apps, with sample data](docs/looks.png)
+![The open notch with music and with a Discord call, and the small one during a call: normal, then muted and deafened, with sample data](docs/looks.png)
 
-- **Music** on a record player, with lyrics and a line that follows the sound
+- **The notch** gets out of the way of every program: only a thin line stays, and clicks go through it
+- **Music** with its cover or on a record player, with lyrics and a line that follows the sound
 - **Notifications** with who wrote and from which app, and a box to write a reply
-- **Discord calls** with the channel, how long it has been going, who is there, who joins and who leaves, mute,
-  deafen and leave, read from Discord's own window
+- **Discord calls** with the channel, how long it has been going, who is there, who joins and who leaves,
+  who talks (a green ring), who mutes or deafens, and mute, deafen and leave, read from Discord's own window
+- **One search box** for apps, files, open windows, tasks, messages and copied text (Ctrl+Alt+F)
+- **Who is in the call and the line that is sung** always in sight in the small notch: over other programs, over games, or neither.
+  A small sign on a face shows who is muted or deafened, and your microphone and headphones are one click away
+- **Mute keys** for Discord in every program (Ctrl+Alt+M): a tap toggles, holding mutes while held
+- **What you missed** in one card when you come back
+- **Customize:** sort or hide the icons, move the notch or panel, choose the keys
 - **Focus sessions** that hold messages back until they are over
 - **Clock, timer, stopwatch, weather, calendar with reminders, tasks**
 - **Clipboard** for copied text and pictures, and a shelf for files (only where they are is kept)
-- **Controls** for volume, brightness, Wi-Fi, Bluetooth and more, and running apps
-- **Four shapes and four materials:** Obsidian, Crystal, Champagne and Aurora. The
-  glass takes its colours from what is behind it, and the music from the cover.
+- **Volume** of every app that plays sound
+- **Controls** for brightness, Wi-Fi, Bluetooth and more, and running apps
+- **Five shapes** (Notch, Glass, Flow, Record and Float) **and five materials:** Obsidian, Crystal, Champagne, Aurora and Liquid glass. The
+  glass shows what is behind it, also while that moves, and the music from the cover.
 
 For Windows 10 (2004) and 11. It is an early version, mostly tested in a simulator.
 
@@ -22,8 +30,20 @@ For Windows 10 (2004) and 11. It is an early version, mostly tested in a simulat
 
 - Windows lets only installed apps read notifications. As this one is not
   signed, it needs **Developer Mode**, which also lets other unsigned apps install.
-- Replies are never sent by themselves. The chat is opened, the words are typed
-  or copied, and you press Enter.
+- During a call, apps made with Chromium (Discord, but also browsers) are told not to rest while other
+  windows cover them. Otherwise Discord says nothing new until it is opened.
+- Search lists the names of files in your own folders and on other built-in drives while you use it.
+  The list stays in memory, is gone two minutes later, and is not sent anywhere.
+- If it is ever stuck: **Ctrl+Alt+R** restarts it. Refresh and Restart are also in the menu of its icon by the
+  clock and at the end of Customize, and starting EdgeLight once more puts it right too.
+- **Ctrl+Alt+E** opens and closes it. Then Tab, the arrows, Enter and Esc work.
+- A reply you send here opens the chat, puts the words in and sends them, but only when the box says by
+  name whose it is and nothing else was written in it. Otherwise it is typed or copied, and you press Enter.
+  This is new and still being tried out on a real computer. Replies to server channels are only copied.
+- Discord tells nothing while it is closed or made small. During a call EdgeLight keeps its window
+  open unseen, and closes it again after the call.
+- Who talks is seen from the ring that Discord draws: a small picture of that part of its window is
+  looked at while you can see the people of the call here. It is not kept or sent.
 - Photos of people in a call are cut out of Discord's window when they can be seen there, and kept
   only on your computer, in `data/pals`.
 - Sender photos are read from Windows' own notification list on your computer.
@@ -37,8 +57,13 @@ For Windows 10 (2004) and 11. It is an early version, mostly tested in a simulat
 |---|---|
 | `src/main.rs` | The window, the mouse, the timers, the icon near the clock |
 | `src/app.rs`, `src/app/` | What the panel shows and how it moves |
+| `src/app/notch.rs` | The notch: its shape, how it moves, and its pages |
 | `src/app/music.rs` | The record player, the song's line and its words |
 | `src/app/style.rs` | The materials, and the page where they are chosen |
+| `src/app/plan.rs` | The order of the icons, the place, the keys, and the page for them |
+| `src/seek.rs`, `src/app/seek.rs` | Search |
+| `src/app/strip.rs` | What stays over games, and the card with what was missed |
+| `src/behind.rs` | Looking at what is behind the open panel. Nothing of it is kept or sent |
 | `src/gfx.rs` | Drawing (Direct2D), and how the glass is made |
 | `src/worker.rs` | Notifications, the song, volume |
 | `src/app/call.rs`, `src/discord.rs` | Calls in Discord, read from its own window |

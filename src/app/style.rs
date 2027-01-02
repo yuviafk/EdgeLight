@@ -8,14 +8,15 @@ pub enum Theme {
     Crystal,
     Champagne,
     Aurora,
+    Liquid,
 }
-pub const THEMES: [(Theme, &str); 4] = [(Theme::Obsidian, "Obsidian"), (Theme::Crystal, "Crystal"), (Theme::Champagne, "Champagne"), (Theme::Aurora, "Aurora")];
+pub const THEMES: [(Theme, &str); 5] = [(Theme::Obsidian, "Obsidian"), (Theme::Crystal, "Crystal"), (Theme::Champagne, "Champagne"), (Theme::Aurora, "Aurora"), (Theme::Liquid, "Liquid glass")];
 /// The dark side, the body and the light of polished metal.
 pub type Metal = [C; 3];
 /// Accents to choose from, as a hue and how strong; the first follows what is behind.
 const ACCENTS: [Option<(f32, f32)>; 6] = [None, Some((231., 0.38)), Some((207., 0.52)), Some((25., 0.36)), Some((158., 0.28)), Some((303., 0.25))];
 /// What is written in the file for each switch, and what the page says.
-const FLAGS: [(&str, &str); 4] = [("Album colours", "Match album colors"), ("Sound bars", "Sound bars"), ("Turntable", "Turntable"), ("Motion", "Reduce motion")];
+pub(super) const FLAGS: [(&str, &str); 11] = [("Album colours", "Match album colors"), ("Sound bars", "Sound bars"), ("Turntable", "Turntable"), ("Motion", "Reduce motion"), ("Hide over all apps", "Hide while an app is in front"), ("Notch turntable", "Turntable"), ("Call over games", "Show over games"), ("Lyrics over games", "Show over games"), ("Missed", "Show what you missed"), ("Call always", "Always show"), ("Lyrics always", "Always show")];
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Style {
@@ -24,8 +25,11 @@ pub struct Style {
     pub cover: f32,
     pub blur: f32,
     pub accent: usize,
-    /// Colours from the cover, sound bars, the turntable and motion.
-    pub on: [bool; 4],
+    /// Colours from the cover, sound bars, the turntable and motion. For the
+    /// notch: hide over every app, not only large ones, and its turntable. Over
+    /// games: the call and the words. Then the card with what was missed, and the
+    /// call and the words over every program.
+    pub on: [bool; 11],
 }
 impl Style {
     fn file() -> std::path::PathBuf {
@@ -36,7 +40,7 @@ impl Style {
     }
     /// What is missing or makes no sense stays as it was made.
     fn read(s: &str) -> Self {
-        let mut o = Self { theme: Theme::Obsidian, cover: 0.5, blur: 0.5, accent: 0, on: [true; 4] };
+        let mut o = Self { theme: Theme::Obsidian, cover: 0.5, blur: 0.5, accent: 0, on: [true, true, true, true, true, false, true, true, true, true, true] };
         for (k, v) in s.lines().filter_map(|l| l.split_once('=')) {
             let part = v.parse::<f32>().ok().filter(|v| (0. ..=1.).contains(v));
             match k {
@@ -75,6 +79,7 @@ impl Style {
             Theme::Crystal => C(1., 1., 1., 0.78),
             Theme::Champagne => C(1., 0.9, 0.74, 0.66),
             Theme::Aurora => C(0.74, 0.86, 1., 0.62),
+            Theme::Liquid => C(1., 1., 1., 0.95),
         }
     }
     pub fn base(&self, light: bool) -> C {
@@ -85,6 +90,7 @@ impl Style {
             (Theme::Crystal, _) => C(0.11, 0.155, 0.21, 1.),
             (Theme::Champagne, _) => C(0.125, 0.085, 0.058, 1.),
             (Theme::Aurora, _) => C(0.04, 0.05, 0.13, 1.),
+            (Theme::Liquid, _) => C(0.07, 0.085, 0.11, 1.),
         }
     }
     /// How much of the material lies over what is behind.
@@ -94,12 +100,22 @@ impl Style {
             Theme::Crystal => 0.46,
             Theme::Champagne => 0.62,
             Theme::Aurora => 0.64,
+            Theme::Liquid => 0.38,
         };
         // The slider goes a good way to both sides of what suits the material.
         (mid + (self.cover - 0.5) * 0.5 + if light { 0.1 } else { 0. }).clamp(0.34, 0.94)
     }
+    /// Drawn finer than the others, and clearer at its edges.
+    pub fn liquid(&self) -> bool {
+        self.theme == Theme::Liquid
+    }
+    /// The edge of liquid glass bends what is behind it. No words stand there,
+    /// so it lets much more through.
+    pub fn brim(&self, light: bool) -> Glass {
+        Glass { cover: 0.1, sheen: 0.12, blur: 1, ..self.glass(light, false) }
+    }
     fn spread(&self) -> i32 {
-        3 + (self.blur * 7.).round() as i32
+        if self.liquid() { 2 + (self.blur * 12.).round() as i32 } else { 3 + (self.blur * 7.).round() as i32 }
     }
     pub fn glass(&self, light: bool, solid: bool) -> Glass {
         let (vivid, sheen) = match self.theme {
@@ -107,6 +123,7 @@ impl Style {
             Theme::Crystal => (1.5, 0.1),
             Theme::Champagne => (1.15, 0.07),
             Theme::Aurora => (1.3, 0.05),
+            Theme::Liquid => (1.55, 0.08),
         };
         let lights = (self.theme == Theme::Aurora).then_some((C(0.1, 0.6, 0.62, 0.26), C(0.5, 0.22, 0.9, 0.34)));
         Glass { base: self.base(light), cover: if solid { 1. } else { self.covers(light) }, vivid, sheen, lights, blur: self.spread() }
@@ -124,12 +141,27 @@ impl App {
                 self.look = l;
                 let name = LOOKS.iter().find(|x| x.0 == l).map_or("", |x| x.1);
                 let _ = std::fs::write(look_file(), name);
+                // It stands still in its new place.
+                self.no.settle(self.mode != Mode::Shut);
+                if l != Look::Notch && matches!(self.tab, Tab::Mixer | Tab::More) {
+                    self.tab = Tab::Controls;
+                }
+                self.aim();
+                for s in [&mut self.w, &mut self.h, &mut self.o, &mut self.b] {
+                    s.rest();
+                }
+                self.after.extend([After::Place, After::Frost]);
                 return;
             }
             Act::Theme(t) => self.style.theme = t,
             Act::Accent(i) => self.style.accent = i,
             Act::Flag(i) => self.style.on[i] ^= true,
-            Act::Reset => self.style = Style::read(""),
+            Act::Reset => {
+                // The last ones belong to another page.
+                let keep = self.style.on;
+                self.style = Style::read("");
+                self.style.on[6..].copy_from_slice(&keep[6..]);
+            }
             _ => {}
         }
         self.style.save();
@@ -154,19 +186,21 @@ impl App {
         y += 24.;
         let (w, h) = ((CW - 10.) / 2., 68.);
         for (i, (t, name)) in THEMES.into_iter().enumerate() {
+            // The last one has a row of its own.
+            let w = if i == 4 { CW } else { w };
             let (q, a) = (r(L + (i % 2) as f32 * (w + 10.), y + (i / 2) as f32 * 94., w, h), Act::Theme(t));
             if q.y + 94. > view.y && q.y < view.y + view.h {
                 let key = format!("scene {i}");
                 if !g.has(&key) {
-                    g.keep(&key, &crate::scenes::material(i, 246, 136));
+                    g.keep(&key, &crate::scenes::material(i, if i == 4 { 512 } else { 246 }, 136));
                 }
                 g.pic(&key, q, 11.);
                 // A pane of the material in front of its landscape.
                 let p = r(q.x + w * 0.47, q.y + 8., w * 0.53 - 1., h - 16.);
                 let s = Style { theme: t, ..Style::read("") };
                 let c = if t == Theme::Crystal { C(0.86, 0.92, 1., 1.) } else { s.base(false).mix(s.metal()[1], if t == Theme::Champagne { 0.5 } else { 0.1 }) };
-                g.fill(p, 9., c.a(if t == Theme::Crystal { 0.62 } else { 0.72 }));
-                g.ring(p, 9., C(1., 1., 1., 0.5), 1.);
+                g.fill(p, 9., c.a(match t { Theme::Crystal => 0.62, Theme::Liquid => 0.24, _ => 0.72 }));
+                g.ring(p, 9., C(1., 1., 1., if t == Theme::Liquid { 0.95 } else { 0.5 }), 1.);
                 let on = self.style.theme == t;
                 if on {
                     g.icon(CHECK, q.x + w - 15., q.y + 18., 15., C(1., 1., 1., 1.), false);
@@ -176,11 +210,11 @@ impl App {
             }
             hits.push((r(q.x, q.y, w, 88.), a));
         }
-        y += 194.;
+        y += 288.;
         self.rule(g, L, y, CW);
         y += 10.;
         let cover = self.style.covers(self.light);
-        for (i, (name, k, say, a)) in [("Glass opacity", self.style.cover, format!("{:.0}%", cover * 100.), Act::Cover), ("Blur", self.style.blur, format!("{} px", self.style.spread() * 4), Act::Blur)].into_iter().enumerate() {
+        for (i, (name, k, say, a)) in [("Glass opacity", self.style.cover, format!("{:.0}%", cover * 100.), Act::Cover), ("Blur", self.style.blur, format!("{} px", self.style.spread() * if self.style.liquid() { 2 } else { 4 }), Act::Blur)].into_iter().enumerate() {
             head(g, name, y);
             g.text(&say, r(RIGHT - 60., y, 60., 18.), 12.5, false, Al::Right, C::WHITE.a(0.85));
             self.slide_at[i] = self.slider(g, hits, L + 1., y + 29., CW - 2., k, C::WHITE, a);
@@ -188,20 +222,7 @@ impl App {
         }
         head(g, "Accent", y);
         y += 24.;
-        for (i, h) in ACCENTS.into_iter().enumerate() {
-            let (x, a) = (L + 11. + i as f32 * 32., Act::Accent(i));
-            let q = r(x - 10.5, y, 21., 21.);
-            match h {
-                Some((h, s)) => g.dot(x, y + 10.5, 10.5, hsv(h, s, 0.98)),
-                // Takes its colour from what is behind.
-                None => g.shape_run(&round_box(q, 10.5), (q.x, q.y), (q.x + 21., q.y + 21.), &[(0., hsv(205., 0.5, 1.)), (0.5, hsv(290., 0.4, 1.)), (1., hsv(25., 0.5, 1.))], 1.),
-            }
-            if self.style.accent == i {
-                g.icon(CHECK, x, y + 10.5, 13., C(0.06, 0.1, 0.18, 1.), false);
-            }
-            self.mark(g, q, 10.5, false, &a);
-            hits.push((r(x - 15., y - 5., 30., 31.), a));
-        }
+        self.accents(g, hits, L, y);
         y += 33.;
         for i in [0, 3, 1, 2] {
             self.rule(g, L, y, CW);
@@ -216,9 +237,9 @@ impl App {
         y += 10.;
         head(g, "Shape", y);
         y += 25.;
-        let w = (CW - 18.) / 4.;
+        let w = (CW - 20.) / 5.;
         for (i, (l, name)) in LOOKS.into_iter().enumerate() {
-            let (q, a) = (r(L + i as f32 * (w + 6.), y, w, 29.), Act::Shape(l));
+            let (q, a) = (r(L + i as f32 * (w + 5.), y, w, 29.), Act::Shape(l));
             g.fill(q, 9., C::WHITE.a(if self.look == l { 0.24 } else { 0.06 + 0.06 * self.warm(&a) }));
             g.text(name, q, 12., self.look == l, Al::Mid, C::WHITE.a(if self.look == l { 1. } else { 0.75 }));
             hits.push((q, a));
@@ -228,9 +249,25 @@ impl App {
         within(hits, from, view);
         self.reach = (y - y0 + 8. - view.h).max(0.);
     }
+    pub(super) fn accents(&self, g: &mut Gfx, hits: &mut Vec<(R, Act)>, x0: f32, y: f32) {
+        for (i, h) in ACCENTS.into_iter().enumerate() {
+            let (x, a) = (x0 + 11. + i as f32 * 32., Act::Accent(i));
+            let q = r(x - 10.5, y, 21., 21.);
+            match h {
+                Some((h, s)) => g.dot(x, y + 10.5, 10.5, hsv(h, s, 0.98)),
+                // Takes its colour from what is behind.
+                None => g.shape_run(&round_box(q, 10.5), (q.x, q.y), (q.x + 21., q.y + 21.), &[(0., hsv(205., 0.5, 1.)), (0.5, hsv(290., 0.4, 1.)), (1., hsv(25., 0.5, 1.))], 1.),
+            }
+            if self.style.accent == i {
+                g.icon(CHECK, x, y + 10.5, 13., C(0.06, 0.1, 0.18, 1.), false);
+            }
+            self.mark(g, q, 10.5, false, &a);
+            hits.push((r(x - 15., y - 5., 30., 31.), a));
+        }
+    }
     pub(super) fn switch_at(&self, g: &mut Gfx, x: f32, y: f32, on: bool, a: &Act) {
         let q = r(x, y, 34., 19.);
-        g.fill(q, 9.5, if on { C(0.3, 0.6, 0.95, 1.).mix(self.accent, 0.35) } else { C::WHITE.a(0.26 + 0.06 * self.warm(a)) });
+        g.fill(q, 9.5, if on && self.notched() { C(0.8, 0.72, 0.58, 1.) } else if on { C(0.3, 0.6, 0.95, 1.).mix(self.accent, 0.35) } else { C::WHITE.a(0.26 + 0.06 * self.warm(a)) });
         g.dot(if on { x + 24.5 } else { x + 9.5 }, y + 9.5, 7.3, C(1., 1., 1., 1.));
     }
     /// A ring around the one that is chosen.
@@ -245,7 +282,7 @@ mod tests {
     use super::*;
     #[test]
     fn a_style_is_kept_and_odd_files_are_no_trouble() {
-        let s = Style { theme: Theme::Champagne, cover: 0.25, blur: 1., accent: 3, on: [false, true, false, true] };
+        let s = Style { theme: Theme::Champagne, cover: 0.25, blur: 1., accent: 3, on: [false, true, false, true, false, true, false, true, false, false, true] };
         assert_eq!(Style::read(&s.write()), s);
         assert_eq!(Style::read("theme=Gold\ncover=9\nblur=NaN\naccent=77\nx\n=="), Style::read(""));
     }

@@ -11,7 +11,7 @@ pub const TABS: [(Tab, &str, &str); 8] = [
     (Tab::Music, MUSIC, "Music"), (Tab::Notes, BELL, "Notifications"), (Tab::Clock, CLOCK, "Clock"), (Tab::Calendar, CALENDAR, "Calendar"),
     (Tab::Todo, TODO, "Tasks"), (Tab::Clips, CLIPS, "Clipboard"), (Tab::Controls, SLIDERS, "Controls"), (Tab::Apps, GRID, "Running apps"),
 ];
-const TILES: [(Ctl, &str, &str); 12] = [
+pub(super) const TILES: [(Ctl, &str, &str); 12] = [
     (Ctl::Wifi, WIFI, "Wi-Fi"), (Ctl::Bluetooth, BLUETOOTH, "Bluetooth"), (Ctl::Mute, MUTE, "Mute"), (Ctl::Mic, MIC, "Mute mic"),
     (Ctl::Awake, CUP, "Awake"), (Ctl::Start, ROCKET, "Autostart"), (Ctl::Night, MOON, "Night"), (Ctl::Desktop, SCREEN, "Desktop"),
     (Ctl::Files, FOLDER, "Files"), (Ctl::Settings, GEAR, "Settings"), (Ctl::Lock, LOCK, "Lock"), (Ctl::Sleep, ZZZ, "Sleep"),
@@ -38,6 +38,8 @@ pub struct Tabs {
     /// Where the volume and brightness lines are, for the mouse.
     pub vol_at: (f32, f32),
     pub bright_at: (f32, f32),
+    /// Where the line of the song is in the notch.
+    pub line_at: (f32, f32),
     pub said: Option<(Instant, String)>,
 }
 fn file() -> std::path::PathBuf {
@@ -47,7 +49,7 @@ impl Tabs {
     pub fn new() -> Self {
         let s = std::fs::read_to_string(file()).unwrap_or_default();
         let todo = s.lines().filter_map(|l| l.split_once('\t')).map(|(d, t)| (d == "1", t.to_string())).collect();
-        Self { todo, clips: vec![], states: States::default(), programs: vec![], lyrics: Lyrics::Looking, arm: Sp { x: REST, v: 0., to: REST }, turn: (0., 0., Instant::now()), heard: [0.; BANDS], bars: [0.; BANDS], slots: ((0, 0, false), vec![0.]), at: Sp::default(), held: None, vol_at: (0., 1.), bright_at: (0., 1.), said: None }
+        Self { todo, clips: vec![], states: States::default(), programs: vec![], lyrics: Lyrics::Looking, arm: Sp { x: REST, v: 0., to: REST }, turn: (0., 0., Instant::now()), heard: [0.; BANDS], bars: [0.; BANDS], slots: ((0, 0, false), vec![0.]), at: Sp::default(), held: None, vol_at: (0., 1.), bright_at: (0., 1.), line_at: (0., 1.), said: None }
     }
     fn save(&mut self) {
         // What is done goes to the end.
@@ -395,27 +397,11 @@ impl App {
             let hot = self.hot(&a) || self.hot(&x);
             let k = self.warm(&a).max(self.warm(&x));
             let dim = if f.size.is_some() { 1. } else { 0.45 };
-            let (key, kind) = (f.key(), crate::files::kind(&f.path));
-            let thumb = |g: &mut Gfx, q: R| {
-                if kind == "Audio" {
-                    g.fill(q, 7., C(0.68, 0.61, 0.9, 1.));
-                    g.icon(WAVE, q.x + q.w / 2., q.y + q.h / 2., 20., C(1., 1., 1., 1.), false);
-                } else if matches!(kind, "Image" | "Video") && g.pic(&key, q, 7.) {
-                    g.ring(q, 7., C(1., 1., 1., 0.3), 1.);
-                    if kind == "Video" {
-                        g.dot(q.x + q.w / 2., q.y + q.h / 2., 8.5, C(0., 0., 0., 0.45));
-                        g.icon(PLAY, q.x + q.w / 2. + 0.5, q.y + q.h / 2., 9., C(1., 1., 1., 1.), true);
-                    }
-                } else if !g.pic(&key, r(q.x + (q.w - q.h) / 2., q.y, q.h, q.h), 3.) {
-                    g.fill(q, 7., C::WHITE.a(0.12));
-                    g.icon(if kind == "Folder" { FOLDER } else { FILE }, q.x + q.w / 2., q.y + q.h / 2., 18., C::WHITE, false);
-                }
-            };
             if self.grid {
                 let w = CW / 3.;
                 let q = r(L + (i % 3) as f32 * w, at, w, high);
                 g.fill(r(q.x + 1., q.y + 3., w - 2., high - 5.), 9., C::WHITE.a(0.08 * k));
-                thumb(g, r(q.x + 8., q.y + 9., w - 16., 42.));
+                self.thumb(g, i, r(q.x + 8., q.y + 9., w - 16., 42.));
                 g.text(&f.name(), r(q.x + 5., q.y + 56., w - 10., 18.), 11.5, false, Al::Mid, C::WHITE.a(dim));
                 hits.push((q, a));
                 if hot {
@@ -424,7 +410,7 @@ impl App {
                 continue;
             }
             g.fill(r(L - 4., at + 2., CW + 8., high - 4.), 10., C::WHITE.a(0.07 * k));
-            thumb(g, r(L + 1., at + 8., 54., 32.));
+            self.thumb(g, i, r(L + 1., at + 8., 54., 32.));
             let end = RIGHT - if hot { 52. } else { 28. };
             g.text(&f.name(), r(L + 68., at + 6., end - L - 68., 19.), 13.5, true, Al::Left, C::WHITE.a(dim));
             g.text(&f.about(), r(L + 68., at + 24., end - L - 68., 17.), 12., false, Al::Left, C::WHITE.a(0.65 * dim));
@@ -438,6 +424,24 @@ impl App {
         g.unclip();
         within(hits, from, view);
         self.reach = (self.files.len().div_ceil(cols) as f32 * high - view.h).max(0.);
+    }
+    /// A small picture of a file, or what stands for its kind.
+    pub(super) fn thumb(&self, g: &mut Gfx, i: usize, q: R) {
+        let f = &self.files[i];
+        let (key, kind) = (f.key(), crate::files::kind(&f.path));
+        if kind == "Audio" {
+            g.fill(q, 7., C(0.68, 0.61, 0.9, 1.));
+            g.icon(WAVE, q.x + q.w / 2., q.y + q.h / 2., 20., C(1., 1., 1., 1.), false);
+        } else if matches!(kind, "Image" | "Video") && g.pic(&key, q, 7.) {
+            g.ring(q, 7., C(1., 1., 1., 0.3), 1.);
+            if kind == "Video" {
+                g.dot(q.x + q.w / 2., q.y + q.h / 2., 8.5, C(0., 0., 0., 0.45));
+                g.icon(PLAY, q.x + q.w / 2. + 0.5, q.y + q.h / 2., 9., C(1., 1., 1., 1.), true);
+            }
+        } else if !g.pic(&key, r(q.x + (q.w - q.h) / 2., q.y, q.h, q.h), 3.) {
+            g.fill(q, 7., C::WHITE.a(0.12));
+            g.icon(if kind == "Folder" { FOLDER } else { FILE }, q.x + q.w / 2., q.y + q.h / 2., 18., C::WHITE, false);
+        }
     }
     /// An open folder of blue glass with papers and a picture in it.
     fn folder(&self, g: &mut Gfx, cx: f32, cy: f32, s: f32) {

@@ -78,7 +78,7 @@ fn listed(to: &Path) -> windows::core::Result<()> {
     let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\EdgeLight");
     let cmd = format!("\"{}\"", to.join("Uninstall.cmd").display());
     let icon = to.join("edgelight.exe").display().to_string();
-    for (n, v) in [(w!("DisplayName"), "Edge light".to_string()), (w!("DisplayVersion"), "1.7.0".into()), (w!("UninstallString"), cmd), (w!("DisplayIcon"), icon)] {
+    for (n, v) in [(w!("DisplayName"), "Edge light".to_string()), (w!("DisplayVersion"), "2.11.1".into()), (w!("UninstallString"), cmd), (w!("DisplayIcon"), icon)] {
         let v: Vec<u16> = v.encode_utf16().chain([0]).collect();
         unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key, n, REG_SZ.0, Some(v.as_ptr().cast()), (v.len() * 2) as u32).ok()? };
     }

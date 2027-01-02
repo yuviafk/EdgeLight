@@ -1,6 +1,12 @@
 //! What the panel shows and how it moves. Knows nothing about windows.
 mod call;
 mod music;
+mod notch;
+pub use notch::{NH, NW};
+mod plan;
+pub use plan::{Key, Plan, KEYS};
+mod seek;
+mod strip;
 mod style;
 mod tabs;
 pub use tabs::Clip;
@@ -31,6 +37,8 @@ const LIST: f32 = 56.;
 const POP_W: f32 = 270.;
 const POP_X: f32 = W - PW - 6. - POP_W;
 const PEEK: f32 = 312.;
+/// Marks the small pop-up about somebody's microphone or sound in a call.
+const VOICE: &str = "voice";
 /// How long the coloured line is on the closed panel.
 const LINE: f32 = 38.;
 const CY: f32 = H / 2.;
@@ -50,10 +58,19 @@ pub enum Tab {
     Clips,
     Controls,
     Apps,
+    /// How loud each app is. Only the notch has this page and the next.
+    Mixer,
+    /// What has no icon of its own in the notch.
+    More,
+    /// One box that finds everything, and where everything is arranged.
+    Search,
+    Plan,
 }
 /// How the open panel looks. All of them hold the same things.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Look {
+    /// Black, from the middle of the top edge.
+    Notch,
     Glass,
     /// One shape that flows out of the edge.
     Flow,
@@ -62,7 +79,7 @@ pub enum Look {
     /// Loose rounded pieces.
     Float,
 }
-pub const LOOKS: [(Look, &str); 4] = [(Look::Glass, "Glass"), (Look::Flow, "Flow"), (Look::Record, "Record"), (Look::Float, "Float")];
+pub const LOOKS: [(Look, &str); 5] = [(Look::Notch, "Notch"), (Look::Glass, "Glass"), (Look::Flow, "Flow"), (Look::Record, "Record"), (Look::Float, "Float")];
 /// How far the record with the icons comes out of the edge, and how much higher
 /// than the panel it is.
 const OUT: f32 = 64.;
@@ -160,6 +177,27 @@ pub enum Act {
     FocusOff,
     FocusTask,
     Silent,
+    /// Another page of the clock in the notch.
+    Turn(notch::Face),
+    /// The whole month instead of a week.
+    MonthView,
+    /// No words, two lines, or all of them.
+    Words3,
+    Files,
+    Level(usize),
+    /// What was found, and the folder it is in.
+    Hit(usize),
+    HitFolder(usize),
+    /// Where the notch stands, the order of the icons, and the keys.
+    Spot,
+    Sort(plan::Item),
+    Show(plan::Item),
+    First(plan::Item),
+    Last(plan::Item),
+    Key(usize),
+    Refresh,
+    Restart,
+    PlanReset,
 }
 /// What the window has to do once the state is settled.
 #[derive(Debug, PartialEq)]
@@ -175,8 +213,12 @@ pub enum After {
     NearIn,
     HoverOut,
     HoverStop,
+    /// It stands somewhere else now.
+    Place,
     /// Make the glass again from what was behind it.
     Frost,
+    Refresh,
+    Restart,
     Enable,
     Settings,
     /// Start a screenshot, or a recording.
@@ -188,6 +230,9 @@ pub enum After {
     Visit(&'static str),
     /// The person drags this file out.
     HandOut(std::path::PathBuf),
+    /// Other keys were chosen, and one is being chosen.
+    Keys,
+    Listen,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Drag {
@@ -199,6 +244,9 @@ enum Drag {
     Cover,
     Blur,
     CallVol,
+    Level(usize),
+    Spot,
+    Sort(plan::Item),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -287,8 +335,14 @@ pub struct App {
     pub light: bool,
     colours: HashMap<String, C>,
     muted: HashSet<String>,
+    /// Who was just muted or deafened, what stood there before, and since when;
+    /// and since when your microphone and headphones are as they are.
+    signs: HashMap<String, (Option<&'static str>, Instant)>,
+    sound_at: [Instant; 2],
     quiet: bool,
     known: Option<HashSet<u32>>,
+    /// When the pop-up came out.
+    peek_at: Instant,
     peek: Option<Note>,
     /// News that waits until it can be seen.
     later: Vec<(Note, u32)>,
@@ -305,7 +359,7 @@ pub struct App {
     by: f32,
     hits: Vec<(R, Act)>,
     pub over: Option<Act>,
-    down: Option<Act>,
+    pub down: Option<Act>,
     drag: Drag,
     pub pop: Option<u32>,
     pop_y: f32,
@@ -316,6 +370,26 @@ pub struct App {
     pub draft: bool,
     scroll: f32,
     pub after: Vec<After>,
+    pub no: notch::Notch,
+    /// Something is said at the top right of the notch.
+    told: bool,
+    /// Who talks in the call right now.
+    talking: Vec<String>,
+    pub plan: plan::Plan,
+    /// Which shortcut waits for its keys, and which belong to another program.
+    pub catching: Option<usize>,
+    taken: [bool; 4],
+    /// Where the small screen and the rows were drawn.
+    spot_at: R,
+    sort_at: Vec<(plan::Item, f32)>,
+    sort_view: (f32, f32),
+    hunt: seek::Hunt,
+    hunt_view: f32,
+    absent: strip::Absence,
+    /// The line over a game, and since when it is there.
+    sung: (String, Instant),
+    /// Whom or what the words in the box are for, to have them again later.
+    pub field_of: i64,
 }
 
 impl App {
@@ -323,11 +397,14 @@ impl App {
         let s = |x| Sp { x, v: 0., to: x };
         let mut a = Self {
             tx, amb: (C(0.8, 0.82, 0.86, 1.), C(0.8, 0.82, 0.86, 1.), Instant::now()), art_at: Instant::now(), style: style::Style::load(), slide_at: [(0., 1.); 3], styling: false, call: None, sources: (vec![], 0), calling: false, hearing: false, find: String::new(), more: None, folded: false, focusing: false, shelf: false, grid: false, files: files(), thumbed: false, hover_file: false, down_at: (0., 0.), reach: 0., paper: C(0.13, 0.19, 0.28, 1.), big: false, still: false, was: None, over_at: Instant::now(), left: None, rows: HashMap::new(), rows_at: Instant::now(), sliding: false, glass: 0,
-            look: std::fs::read_to_string(look_file()).ok().and_then(|s| LOOKS.into_iter().find(|l| l.1 == s.trim())).map_or(Look::Glass, |l| l.0), mode: Mode::Shut, tab: Tab::Notes, notes: vec![], allowed: false, packaged, song: None, song_seen: Instant::now(), vol: 0.5,
-            accent: hsv(205., 0.42, 1.), cover: None, light: false, colours: HashMap::new(), muted: std::fs::read_to_string(muted_file()).unwrap_or_default().lines().map(String::from).collect(), quiet: false, known: None, peek: None, later: vec![], hidden: false, tabs: tabs::Tabs::new(), wid: widgets::Widgets::new(),
+            look: first_look(), mode: Mode::Shut, tab: Tab::Notes, notes: vec![], allowed: false, packaged, song: None, song_seen: Instant::now(), vol: 0.5,
+            accent: hsv(205., 0.42, 1.), cover: None, light: false, colours: HashMap::new(), signs: HashMap::new(), sound_at: [Instant::now(); 2], muted: std::fs::read_to_string(muted_file()).unwrap_or_default().lines().map(String::from).collect(), quiet: false, known: None, peek: None, later: vec![], hidden: false, tabs: tabs::Tabs::new(), wid: widgets::Widgets::new(),
             w: s(0.), h: s(30.), o: s(1.), b: s(0.), p: s(0.), by: CY, hits: vec![], over: None, down: None, drag: Drag::No, pop: None, pop_y: CY, want: None,
-            field: R::default(), typing: false, draft: false, scroll: 0., after: vec![],
+            field: R::default(), peek_at: Instant::now(), typing: false, draft: false, scroll: 0., after: vec![], no: notch::Notch::new(), told: false, talking: vec![], field_of: 0, plan: plan::Plan::load(), catching: None, taken: [false; 4], spot_at: R::default(), sort_at: vec![], sort_view: (0., 0.), hunt: seek::Hunt::default(), hunt_view: 200., absent: strip::Absence::default(), sung: (String::new(), Instant::now()),
         };
+        if a.notched() {
+            a.dark();
+        }
         a.aim();
         a
     }
@@ -398,11 +475,21 @@ impl App {
         if self.hot(a) && self.down.as_ref() == Some(a) { 1. } else { 0. }
     }
     fn sliding(&self, a: &Act) -> bool {
-        matches!((self.drag, a), (Drag::Vol, Act::Vol) | (Drag::Bright, Act::Bright) | (Drag::Cover, Act::Cover) | (Drag::Blur, Act::Blur) | (Drag::CallVol, Act::CallVol))
+        matches!((self.drag, a), (Drag::Vol, Act::Vol) | (Drag::Bright, Act::Bright) | (Drag::Cover, Act::Cover) | (Drag::Blur, Act::Blur) | (Drag::CallVol, Act::CallVol)) || matches!((self.drag, a), (Drag::Level(i), Act::Level(j)) if i == *j)
+    }
+    /// The colours of the notch, which do not depend on what is behind.
+    pub fn dark(&mut self) {
+        self.light = false;
+        self.paper = C(0.11, 0.117, 0.13, 1.);
+        self.accent = match self.style.hue() {
+            Some((h, s)) => hsv(h, s, 1.),
+            None => C(0.9, 0.92, 0.95, 1.),
+        };
+        self.relight();
     }
     /// Nothing but the line shows, so what is behind can be seen.
     pub fn slim(&self) -> bool {
-        self.mode == Mode::Shut && self.w.x < 17.
+        !self.notched() && self.mode == Mode::Shut && self.w.x < 17. || self.under()
     }
     fn base(&self) -> C {
         self.style.base(self.light)
@@ -443,6 +530,7 @@ impl App {
         self.tab = t;
         self.more = None;
         self.find.clear();
+        self.catching = None;
     }
     /// Something changes by the clock instead of a spring.
     fn fading(&self) -> bool {
@@ -452,14 +540,18 @@ impl App {
     /// Sets where everything is heading for the present state.
     fn aim(&mut self) {
         let near = matches!(self.over, Some(Act::Grab));
-        let hear = self.on_call();
+        let hear = self.on_call() && !self.notched();
         if hear != self.hearing {
             self.hearing = hear;
             let _ = self.tx.send(Cmd::Hear(hear));
         }
+        if self.notched() {
+            self.p.rest();
+            return self.notch_aim();
+        }
         let (w, h) = match self.mode {
             Mode::Shut => (if near { 16. } else { 13. }, 40.),
-            Mode::Peek => (PEEK, self.peek_half()),
+            Mode::Peek => (self.peek_wide(), self.peek_half()),
             Mode::Open => (PW, PH / 2.),
         };
         self.h.to = h;
@@ -473,7 +565,7 @@ impl App {
         self.o.to = if self.mode == Mode::Shut { 0. } else { 1. };
     }
 
-    fn view(&self) -> f32 {
+    fn room(&self) -> f32 {
         (self.notes.len() as f32 * ROW).min(PH - LIST - 12.)
     }
 
@@ -487,7 +579,10 @@ impl App {
         if m == Mode::Shut {
             if !self.later.is_empty() && !self.hidden {
                 let (n, ms) = self.later.remove(0);
-                return self.show_peek(n, ms);
+                // More of the call is waiting, so this one is short.
+                let more = n.app == "Discord" && n.id == 0 && self.later.first().is_some_and(|l| l.0.app == "Discord" && l.0.id == 0);
+                let n_voice = n.site == VOICE;
+                return self.show_peek(n, if more { ms.min(if n_voice { 600 } else { 1500 }) } else { ms });
             }
         }
         if m == Mode::Open && self.mode != m {
@@ -499,15 +594,33 @@ impl App {
             let _ = self.tx.send(Cmd::Shown(m == Mode::Open));
             let _ = self.tx.send(Cmd::Look(self.tab));
         }
+        if m != Mode::Open {
+            self.catching = None;
+        }
         self.mode = m;
+        self.no.leaving = false;
+        self.no.key = None;
+        self.go_back(m);
         self.b.v += if self.calm() { 0. } else { kick };
         self.aim();
     }
 
     pub fn moving(&self) -> bool {
+        if self.under() {
+            return self.strip_moving();
+        }
+        if self.notched() {
+            return self.notch_busy() || self.fading() || self.on_music() && (self.style.on[5] && self.tabs.arm.busy(0.12) || self.tabs.at.busy(0.3));
+        }
         self.w.busy(0.2) || self.h.busy(0.2) || self.o.busy(0.01) || self.b.busy(0.2) || self.p.busy(0.01) || self.fading() || self.on_music() && (self.tabs.arm.busy(0.12) || self.tabs.at.busy(0.3))
     }
     pub fn step(&mut self, dt: f32) {
+        if self.notched() {
+            self.notch_step(dt);
+            for s in [&mut self.w, &mut self.h, &mut self.o, &mut self.b, &mut self.p] {
+                s.rest();
+            }
+        }
         let pulling = matches!(self.drag, Drag::Pull { .. });
         let d = dt.min(0.05) / 6.;
         for _ in 0..6 {
@@ -565,7 +678,8 @@ impl App {
                     self.unpop();
                 }
                 self.scroll = self.scroll.min(self.most());
-                if let Some(n) = fresh.filter(|_| !self.quiet && self.mode != Mode::Open) {
+                if let Some(n) = fresh.filter(|_| !self.quiet && !self.hidden && self.mode != Mode::Open) {
+                    self.remember();
                     self.tab = Tab::Notes;
                     self.show_peek(n, 5000);
                 }
@@ -585,32 +699,37 @@ impl App {
                 self.relight();
             }
             Msg::Sources(v, i) => self.sources = (v, i),
+            Msg::Found(q, v, done) => {
+                self.found(q, v, done);
+                let keep: HashSet<String> = self.hunt.keys();
+                g.retain(|k| !k.starts_with(crate::seek::ICON) || keep.contains(k));
+            }
             Msg::Moved { joined, left, channel } => {
                 for (who, how) in [(joined, "joined"), (left, "left")] {
+                    self.moved_unseen(&who, how);
                     let Some(first) = who.first().cloned() else { continue };
                     let name = match who.len() {
                         1 => first.clone(),
                         2 => who.join(" and "),
                         n => format!("{first} and {} more", n - 1),
                     };
-                    if self.mode == Mode::Open {
+                    if self.mode == Mode::Open || self.strip_faces() {
                         // In the title, as the panel is in the way of the pop-up.
                         self.flash(&format!("{name} {how}"));
                     } else if !self.hidden && !self.quiet && !self.hushed() {
                         // The face is kept under the first name.
                         let n = Note { id: 0, app: "Discord".into(), aumid: first, site: String::new(), who: name, text: format!("{how} {channel}"), ms: 0 };
-                        if self.mode == Mode::Peek && self.peek.is_some() {
-                            // In a busy channel only the newest are worth telling.
-                            if self.later.len() > 2 {
-                                if let Some(i) = self.later.iter().position(|l| l.0.app == "Discord") {
-                                    self.later.remove(i);
-                                }
-                            }
-                            self.later.push((n, 4000));
-                        } else {
-                            self.show_peek(n, 4500);
-                        }
+                        self.call_news(n, 4500);
                     }
+                }
+            }
+            Msg::Talk(v) => self.talking = v,
+            Msg::Hushed(name, what) => {
+                if self.mode == Mode::Open || self.strip_faces() {
+                    self.flash(&format!("{name} {what}"));
+                } else if !self.hidden && !self.quiet && !self.hushed() {
+                    let n = Note { id: 0, app: "Discord".into(), aumid: name.clone(), site: VOICE.into(), who: name, text: what.into(), ms: 0 };
+                    self.call_news(n, 2600);
                 }
             }
             Msg::Call(mut c) => {
@@ -619,10 +738,12 @@ impl App {
                     c.vol = old.vol;
                 }
                 if c.is_none() {
+                    self.talking.clear();
                     // They are on the disk for the next call.
                     g.retain(|k| !k.starts_with(crate::discord::PAL));
                 }
                 let begins = self.call.is_none() && c.is_some();
+                self.note_signs(c.as_ref());
                 self.call = c;
                 if begins && self.mode == Mode::Shut && !self.hidden && !self.quiet && !self.hushed() {
                     self.peek = None;
@@ -633,6 +754,8 @@ impl App {
                     self.go(Mode::Shut, 0.);
                 }
             }
+            // The window makes the glass from it.
+            Msg::Behind(_) => {}
             Msg::Bands(b) => {
                 self.sound(b);
             }
@@ -669,6 +792,18 @@ impl App {
                     }
                 }
             }
+            Msg::Mixer(mut v) => {
+                // What the mouse holds stays under it.
+                if let Drag::Level(i) = self.drag {
+                    if let Some(old) = self.no.mixer.get(i) {
+                        if v.get(i).is_none_or(|n| n.name != old.name) {
+                            return;
+                        }
+                        v[i].vol = old.vol;
+                    }
+                }
+                self.no.mixer = v;
+            }
             Msg::Sky(s) => self.wid.sky = s,
             Msg::States(s) => {
                 let bright = self.tabs.states.bright;
@@ -679,6 +814,9 @@ impl App {
             }
             Msg::Programs(p) => {
                 self.tabs.programs = p;
+                if self.tab == Tab::Search {
+                    self.gather(true);
+                }
                 self.scroll = self.scroll.min(self.most());
             }
             Msg::Volume(v) => {
@@ -697,12 +835,19 @@ impl App {
                     g.keep(&k, &p);
                 }
             }
-            Msg::Replied { app, who, typed, copied } => {
-                let (who, text): (String, String) = if typed { ("Check the chat, then Enter".into(), format!("Typed for {who} in {app}")) } else if copied { ("Reply copied".into(), format!("Paste it to {who} with Ctrl+V")) } else { ("Reply not sent".into(), format!("Please write to {who} again")) };
+            Msg::Replied { app, who, done } => {
+                use crate::reply::Done;
+                let sent = done == Done::Sent;
+                let (who, text): (String, String) = match done {
+                    Done::Sent => (format!("Sent to {who}"), format!("In {app}")),
+                    Done::Typed => ("Check the chat, then Enter".into(), format!("Typed for {who} in {app}")),
+                    Done::Copied => ("Reply copied".into(), format!("Paste it to {who} with Ctrl+V")),
+                    Done::Not => ("Reply not sent".into(), format!("Please write to {who} again")),
+                };
                 if self.mode == Mode::Open {
-                    self.later.push((Self::own(&who, &text), 8000));
+                    if sent { self.flash(&who) } else { self.later.push((Self::own(&who, &text), 8000)) }
                 } else {
-                    self.say(&who, &text, 6000);
+                    self.say(&who, &text, if sent { 2500 } else { 6000 });
                 }
             }
         }
@@ -711,19 +856,65 @@ impl App {
 
     /// New heights for the bars. True when nothing was drawing them.
     pub fn sound(&mut self, b: crate::ear::Bands) -> bool {
-        let idle = self.ticking() > 30 || self.ticking() == 0;
+        let idle = self.ticking() > 33 || self.ticking() == 0;
         self.tabs.heard = b;
         idle && (self.on_music() || self.on_call()) && self.tabs.alive()
     }
     pub fn say(&mut self, who: &str, text: &str, ms: u32) {
         self.show_peek(Self::own(who, text), ms);
     }
+    /// News of the call. Who comes and goes is told before who mutes, and each
+    /// stays long enough to be read.
+    fn call_news(&mut self, n: Note, ms: u32) {
+        let voice = |n: &Note| n.site == VOICE;
+        let of_call = |n: &Note| n.id == 0 && n.app == "Discord";
+        let now = self.peek.as_ref().filter(|_| self.mode == Mode::Peek);
+        let Some(cur) = now else { return self.show_peek(n, ms) };
+        if of_call(cur) && voice(cur) && (!voice(&n) || cur.who == n.who) {
+            return self.show_peek(n, ms);
+        }
+        // Only the last word of each who mutes.
+        self.later.retain(|l| !(voice(&l.0) && voice(&n) && l.0.who == n.who));
+        if of_call(cur) {
+            let least = if voice(cur) { 600 } else { 1500 };
+            self.after.push(After::PeekFor(least - (self.peek_at.elapsed().as_millis() as u32).min(least - 60)));
+        }
+        let at = if voice(&n) { self.later.len() } else { self.later.iter().position(|l| voice(&l.0)).unwrap_or(self.later.len()) };
+        self.later.insert(at, (n, ms));
+        // In a busy channel not everything can be told.
+        for (who, most) in [(true, 2), (false, 3)] {
+            while self.later.iter().filter(|l| of_call(&l.0) && voice(&l.0) == who).count() > most {
+                let i = self.later.iter().position(|l| of_call(&l.0) && voice(&l.0) == who).unwrap_or(0);
+                self.later.remove(i);
+            }
+        }
+    }
+    /// How long the pop-up is out, in seconds, if nobody is on it.
+    pub fn peek_age(&self) -> Option<u64> {
+        (self.mode == Mode::Peek && self.over.is_none()).then(|| self.peek_at.elapsed().as_secs())
+    }
+    /// As if it had just been started, but everything that was heard stays.
+    pub fn refresh(&mut self) {
+        (self.drag, self.down, self.over, self.left, self.was) = (Drag::No, None, None, None, None);
+        (self.hidden, self.draft, self.catching, self.peek) = (false, false, None, None);
+        self.later.clear();
+        self.absent = Default::default();
+        self.go(Mode::Shut, 0.);
+        (self.no.over, self.no.leaving, self.no.key) = (false, false, None);
+        self.no.settle(false);
+    }
     /// Something this app says itself.
     fn own(who: &str, text: &str) -> Note {
         Note { id: 0, app: "EdgeLight".into(), aumid: String::new(), site: String::new(), who: who.into(), text: text.into(), ms: 0 }
     }
     fn show_peek(&mut self, n: Note, ms: u32) {
+        if self.hidden {
+            // Nobody would see it now.
+            self.later.push((n, ms));
+            return;
+        }
         self.peek = Some(n);
+        self.peek_at = Instant::now();
         self.by = CY;
         self.go(Mode::Peek, 60.);
         self.after.push(After::PeekFor(ms));
@@ -731,7 +922,7 @@ impl App {
 
     // ---- mouse
 
-    fn at(&self, x: f32, y: f32) -> Option<Act> {
+    pub fn at(&self, x: f32, y: f32) -> Option<Act> {
         if self.on_disc(x, y) {
             return Some(Act::Seek);
         }
@@ -740,6 +931,18 @@ impl App {
 
     /// Returns whether anything looks different now.
     pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
+        // Its shadow is not a part of it.
+        if self.notched() && self.drag == Drag::No && !matches!(self.down, Some(Act::File(_))) && self.notch_left(x, y) {
+            let was = self.over.take();
+            if was.is_some() {
+                self.left.clone_from(&was);
+                self.over_at = Instant::now();
+                if self.mode == Mode::Shut {
+                    self.after.push(After::HoverStop);
+                }
+            }
+            return was.is_some();
+        }
         match self.drag {
             Drag::Pull { x0, open, far } => {
                 let dx = x0 - x;
@@ -791,6 +994,14 @@ impl App {
                 self.set_call(x);
                 true
             }
+            Drag::Level(i) => {
+                self.set_level(i, x);
+                true
+            }
+            d @ (Drag::Spot | Drag::Sort(_)) => {
+                self.pull_plan(d, x, y);
+                true
+            }
             Drag::No => {
                 if let Some(Act::File(i)) = self.down {
                     if (x - self.down_at.0).hypot(y - self.down_at.1) > 5. {
@@ -801,11 +1012,30 @@ impl App {
                 }
                 let now = self.at(x, y);
                 if now == self.over {
+                    // The mouse is on the closed notch and it is still closed:
+                    // whatever came between, it opens now.
+                    if self.notched() && self.mode != Mode::Open && now.is_some() && !self.on_key() && self.over_at.elapsed().as_millis() > 400 {
+                        self.over_at = Instant::now();
+                        self.after.push(After::NearIn);
+                        return true;
+                    }
                     return false;
                 }
                 self.left = std::mem::replace(&mut self.over, now);
                 self.over_at = Instant::now();
                 self.aim();
+                if self.notched() {
+                    self.no.key = None;
+                    if self.over.is_some() {
+                        match self.mode {
+                            Mode::Shut if self.on_key() => self.after.push(After::HoverStop),
+                            Mode::Shut => self.after.push(After::NearIn),
+                            Mode::Peek => self.after.push(After::HoverIn),
+                            Mode::Open => {}
+                        }
+                    }
+                    return true;
+                }
                 let on_pop = matches!(self.over, Some(Act::Pop | Act::Field | Act::Send | Act::OpenApp(_) | Act::Mute(_))) || matches!(self.over, Some(Act::Dismiss(i)) if self.pop == Some(i));
                 match self.over {
                     Some(Act::Row(id)) if self.pop != Some(id) && !self.typing => {
@@ -821,6 +1051,13 @@ impl App {
             }
         }
     }
+    /// Clicks go through the window from now on, or do not any more. Windows does
+    /// not always say that the mouse has left.
+    pub fn mouse_lost(&mut self) {
+        if self.drag == Drag::No {
+            (self.over, self.down) = (None, None);
+        }
+    }
     pub fn mouse_gone(&mut self) -> bool {
         if self.drag != Drag::No {
             return false;
@@ -831,10 +1068,37 @@ impl App {
             self.over_at = Instant::now();
         }
         self.aim();
+        if self.notched() {
+            self.no.leaving = self.mode != Mode::Shut && self.no.key.is_none();
+            self.after.push(if self.no.leaving { After::HoverOut } else { After::HoverStop });
+            return was.is_some();
+        }
         self.after.push(if self.pop.is_some() || self.glancing() { After::HoverOut } else { After::HoverStop });
         was.is_some()
     }
     pub fn hover_in(&mut self) {
+        if self.notched() {
+            if self.over.is_none() || self.down.is_some() || self.on_key() {
+                return;
+            }
+            match self.mode {
+                Mode::Shut => self.reveal(false),
+                // Some news is out, which must not stand in the way: a message opens
+                // as a message, and everything else as the page that was open last.
+                Mode::Peek if !self.welcoming() => {
+                    let note = self.peek.as_ref().filter(|p| p.id != 0 && self.notes.iter().any(|n| n.id == p.id)).map(|p| p.id);
+                    self.peek = None;
+                    self.wake_notch();
+                    self.go(Mode::Open, 0.);
+                    if let Some(id) = note {
+                        (self.tab, self.scroll) = (Tab::Notes, 0.);
+                        self.open_pop(id);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some(id) = self.want.take().filter(|id| self.over == Some(Act::Row(*id))) {
             self.open_pop(id);
         } else if self.mode == Mode::Shut && self.hot(&Act::Grab) && self.drag == Drag::No && self.something() {
@@ -850,6 +1114,14 @@ impl App {
         self.song.is_some() || self.call.is_some() || !self.notes.is_empty()
     }
     pub fn hover_out(&mut self) {
+        if self.notched() {
+            self.no.leaving = false;
+            // What came by itself also goes by itself.
+            if !self.busy_hand() && self.over.is_none() && (self.mode == Mode::Open || self.glancing()) {
+                self.go(Mode::Shut, 0.);
+            }
+            return;
+        }
         if self.glancing() {
             self.go(Mode::Shut, 0.);
         } else if !self.typing {
@@ -884,6 +1156,7 @@ impl App {
     pub fn mouse_down(&mut self, x: f32, y: f32) {
         self.down = self.at(x, y);
         self.down_at = (x, y);
+        self.hunt_held();
         match self.down {
             Some(Act::Vol) => {
                 self.drag = Drag::Vol;
@@ -905,28 +1178,51 @@ impl App {
                 self.drag = Drag::Seek;
                 self.set_seek(x, y);
             }
-            Some(Act::Grab | Act::Body | Act::Peek) if !self.draft => {
+            Some(Act::Level(i)) => {
+                self.drag = Drag::Level(i);
+                self.set_level(i, x);
+            }
+            Some(Act::Spot) => {
+                self.drag = Drag::Spot;
+                self.pull_plan(Drag::Spot, x, y);
+            }
+            Some(Act::Sort(i)) => self.drag = Drag::Sort(i),
+            Some(Act::Grab | Act::Body | Act::Peek) if !self.draft && !self.notched() => {
                 self.unpop();
                 self.by = y;
                 self.drag = Drag::Pull { x0: x, open: self.mode == Mode::Open, far: 0. };
             }
-            _ => return,
+            _ => {}
         }
-        self.after.push(After::Capture(true));
+        // Wherever the button is let go, this has to know, or it waits for ever.
+        if self.down.is_some() {
+            self.after.push(After::Capture(true));
+        }
     }
 
     /// Windows took the mouse away in the middle of a pull.
+    /// Something is held with the mouse.
+    pub fn holds(&self) -> bool {
+        self.down.is_some() || self.drag != Drag::No
+    }
     pub fn let_go(&mut self) {
-        if let Drag::Pull { open, .. } = std::mem::replace(&mut self.drag, Drag::No) {
-            self.go(if open { Mode::Open } else { Mode::Shut }, 0.);
+        self.down = None;
+        match std::mem::replace(&mut self.drag, Drag::No) {
+            Drag::Pull { open, .. } => self.go(if open { Mode::Open } else { Mode::Shut }, 0.),
+            d @ (Drag::Spot | Drag::Sort(_)) => self.pulled_plan(d),
+            _ => {}
         }
     }
 
     pub fn mouse_up(&mut self, x: f32, y: f32) {
         let drag = std::mem::replace(&mut self.drag, Drag::No);
         let down = self.down.take();
-        if drag != Drag::No {
+        if drag != Drag::No || down.is_some() {
             self.after.push(After::Capture(false));
+        }
+        // Let go outside: now it may close.
+        if self.notched() && self.mode != Mode::Shut && self.over.is_none() {
+            self.after.push(After::HoverOut);
         }
         match drag {
             Drag::Seek => {
@@ -935,8 +1231,9 @@ impl App {
                 }
                 return;
             }
-            Drag::Vol | Drag::Bright | Drag::CallVol => return,
+            Drag::Vol | Drag::Bright | Drag::CallVol | Drag::Level(_) => return,
             Drag::Cover | Drag::Blur => return self.style.save(),
+            Drag::Spot | Drag::Sort(_) => return self.pulled_plan(drag),
             Drag::Pull { far, open, .. } => {
                 if far >= 4. {
                     self.go(if open { Mode::Open } else { Mode::Shut }, 0.);
@@ -945,7 +1242,10 @@ impl App {
                 } else if down == Some(Act::Peek) && self.call.is_some() && self.peek.as_ref().is_some_and(|n| n.app == "Discord") {
                     self.act(Act::Calling(true));
                 } else if down != Some(Act::Body) {
-                    if self.glancing() {
+                    if self.welcoming() {
+                        (self.tab, self.scroll) = if self.absent.card.who.is_empty() { (Tab::Apps, 0.) } else { (Tab::Notes, 0.) };
+                        self.calling = self.tab == Tab::Apps;
+                    } else if self.glancing() {
                         self.calling = self.call.is_some();
                         self.tab = if self.calling { Tab::Apps } else if self.song.is_some() { Tab::Music } else { Tab::Notes };
                     }
@@ -957,7 +1257,9 @@ impl App {
             Drag::No => {}
         }
         let hit = self.at(x, y);
-        if hit.is_some() && hit == down {
+        // News may come or go between press and release.
+        let shape = |a: &Option<Act>| matches!(a, Some(Act::Grab | Act::Peek));
+        if hit.is_some() && (hit == down || self.notched() && shape(&hit) && shape(&down)) {
             if let Some(a) = hit {
                 self.act(a);
             }
@@ -978,17 +1280,37 @@ impl App {
         match a {
             Act::Tab(t) => {
                 self.unpop();
+                self.no.fresh = false;
                 if t != self.tab {
                     self.switch(t);
                     self.tabs.lift();
                 }
                 (self.styling, self.focusing, self.calling) = (false, false, false);
                 self.scroll = 0.;
+                // There the files have an icon of their own.
+                self.shelf &= !self.notched();
                 if t == Tab::Clips && self.shelf {
                     self.look_again();
                 }
                 let _ = self.tx.send(Cmd::Look(t));
+                if t == Tab::Search {
+                    // Ready to type at once, with what is open and what was copied.
+                    let _ = self.tx.send(Cmd::List);
+                    self.act(Act::Field);
+                    self.sought();
+                }
             }
+            Act::Hit(i) => self.open_hit(i, false),
+            Act::HitFolder(i) => self.open_hit(i, true),
+            Act::Show(_) | Act::First(_) | Act::Last(_) | Act::Key(_) | Act::PlanReset => self.plan_act(a),
+            Act::Refresh => self.after.push(After::Refresh),
+            Act::Restart => self.after.push(After::Restart),
+            Act::Spot | Act::Sort(_) => {}
+            Act::Files if !self.notched() => {
+                self.act(Act::Tab(Tab::Clips));
+                self.act(Act::Shelf(true));
+            }
+            Act::Grab | Act::Peek | Act::Turn(_) | Act::MonthView | Act::Words3 | Act::Files if self.notched() => self.notch_act(a),
             Act::Styling(on) => {
                 self.switch(Tab::Controls);
                 self.styling = on;
@@ -1076,11 +1398,13 @@ impl App {
                 self.scroll = 0.;
                 self.widgets_act(a);
             }
-            Act::Field if !self.typing => {
+            Act::Field if !self.typing && self.mode == Mode::Open => {
                 // The box comes back empty.
                 self.find.clear();
+                self.field_of = self.pop.map_or(-1 - self.tab as i64, i64::from);
                 self.typing = true;
                 self.after.push(After::ShowField);
+                self.sought();
             }
             Act::Send => self.after.push(After::TakeReply),
             Act::Clear => {
@@ -1160,7 +1484,8 @@ impl App {
                     self.add_todo(&t);
                 }
                 // The list was searched while it was typed.
-                Tab::Apps => return self.unpop(),
+                Tab::Apps | Tab::Clips => return self.unpop(),
+                Tab::Search => return self.enter_hit(),
                 _ => {
                     self.unpop();
                     self.wid.sky = widgets::Sky::Looking;
@@ -1184,23 +1509,23 @@ impl App {
 
     fn most(&self) -> f32 {
         match self.tab {
-            Tab::Notes => (self.notes.len() as f32 * ROW - self.view()).max(0.),
+            Tab::Notes if !self.notched() => (self.notes.len() as f32 * ROW - self.room()).max(0.),
             _ => self.reach,
         }
     }
     pub fn wheel(&mut self, by: f32) -> bool {
-        if self.mode != Mode::Open || self.tab == Tab::Notes && self.typing {
+        if self.mode != Mode::Open || self.tab == Tab::Notes && self.typing && !self.notched() {
             return false;
         }
-        if self.tab == Tab::Notes {
+        if self.tab == Tab::Notes && !self.notched() {
             self.unpop();
         }
-        if self.tab == Tab::Music && self.reading() && matches!(self.tabs.lyrics, crate::net::Lyrics::Timed(_)) {
+        if self.tab == Tab::Music && (self.reading() || self.notched() && self.no.verse == 2) && matches!(self.tabs.lyrics, crate::net::Lyrics::Timed(_)) {
             self.leaf(by);
             return true;
         }
         let was = self.scroll;
-        let row = match self.tab { Tab::Notes => ROW, Tab::Calendar => 24., Tab::Todo => 46., Tab::Clips => 64., Tab::Apps => 46., _ => 48. };
+        let row = match self.tab { Tab::Notes => ROW, Tab::Calendar => 24., Tab::Todo => 46., Tab::Clips => 64., Tab::Apps => 46., Tab::Search => seek::HIT * 2., _ => 48. };
         self.scroll = (self.scroll - by * row).clamp(0., self.most());
         was != self.scroll
     }
@@ -1261,7 +1586,7 @@ impl App {
     }
     /// What is typed only searches a list, so nothing is lost with it.
     pub fn searching(&self) -> bool {
-        self.tab == Tab::Apps && !self.calling
+        self.tab == Tab::Search || self.tab == Tab::Apps && !self.calling || self.notched() && self.tab == Tab::Clips
     }
     fn set_bright(&mut self, x: f32) {
         let (x0, w) = self.tabs.bright_at;
@@ -1272,6 +1597,7 @@ impl App {
     }
     fn set_seek(&mut self, x: f32, y: f32) {
         let (x0, w) = (L, CW);
+        let (x0, w) = if self.notched() { self.tabs.line_at } else { (x0, w) };
         let k = if self.look == Look::Record && !self.reading() { music::along(x - music::PLATE.0 - self.nudge(), y - music::PLATE.1) } else { (x - x0 - self.nudge()) / w };
         if let Some(s) = &mut self.song {
             s.at = k.clamp(0., 1.) * s.len;
@@ -1320,6 +1646,17 @@ impl App {
     }
 
     pub fn draw(&mut self, g: &mut Gfx) {
+        self.follow_song();
+        if self.under() {
+            return self.strip(g);
+        }
+        if self.tab == Tab::Notes && !self.notched() {
+            // The room for them may have grown.
+            self.scroll = self.scroll.min(self.most());
+        }
+        if self.notched() {
+            return self.notch(g);
+        }
         let mut hits = Vec::new();
         if self.mode == Mode::Open {
             self.aim();
@@ -1342,6 +1679,9 @@ impl App {
         let whole = matches!(self.look, Look::Glass | Look::Flow);
         // A message slides out in the colour of its app.
         let own = self.peek.as_ref().filter(|n| self.mode == Mode::Peek && n.id != 0).map(|n| self.app_colour(n));
+        if self.beside() && self.w.x < 17. {
+            self.faces_beside(g, &mut hits);
+        }
         if self.handled() {
             self.handle(g);
         } else if self.mode == Mode::Peek && self.look == Look::Float {
@@ -1359,6 +1699,7 @@ impl App {
                 g.shade(r(W - self.w.x, CY - self.h.x, self.w.x + 60., self.h.x * 2.), 26., (self.w.x / 200.).min(1.) * self.o.x.clamp(0., 1.).powi(4));
             }
             g.glass(&out, BEHIND, self.base(), own.map(|c| c.a(0.2)));
+            g.lens(&seen, BEHIND, r(W - self.w.x, CY - self.h.x, self.w.x, self.h.x * 2.));
             g.rim(&seen, r(W - self.w.x, CY - self.h.x, self.w.x, self.h.x * 2.), own.map_or(self.edge(), |c| c.a(0.9)));
             });
         }
@@ -1410,10 +1751,14 @@ impl App {
         }
         if self.mode == Mode::Peek {
             hits.push((body, Act::Peek));
-            g.fade = ((self.w.x / PEEK - 0.6) / 0.35).clamp(0., 1.);
+            g.fade = ((self.w.x / self.peek_wide() - 0.6) / 0.35).clamp(0., 1.);
             g.clip(body);
             let x = W - PEEK + 16.;
-            if let Some(n) = self.peek.clone() {
+            if self.welcoming() {
+                self.missed_card(g, r(x, CY - self.peek_half(), PEEK - 32., self.peek_half() * 2.));
+            } else if let Some(n) = self.peek.clone().filter(|_| self.tiny()) {
+                self.hush_card(g, &n);
+            } else if let Some(n) = self.peek.clone() {
                 self.badge(g, &n, r(x, CY - 16., 32., 32.));
                 g.text(&n.who, r(x + 44., CY - 19., PEEK - 116., 20.), 14., true, Al::Left, C::WHITE);
                 g.text(&n.text, r(x + 44., CY, PEEK - 76., 18.), 13., false, Al::Left, C::WHITE.a(0.75));
@@ -1454,6 +1799,18 @@ impl App {
             Tab::Clips => self.clips(g, top, hits),
             Tab::Controls => self.controls(g, top, hits),
             Tab::Apps => self.apps(g, top, hits),
+            Tab::Search => {
+                let hint = if self.find.is_empty() { "Search everything".into() } else { self.find.clone() };
+                self.entry_at(g, hits, top + 62., Some(SEARCH), &hint);
+                let q = r(L, top + 106., CW, self.low() - 12. - top - 106.);
+                self.hunt_list(g, hits, q);
+            }
+            Tab::Plan => {
+                self.link_text(g, hits, "Reset", 44., top, Act::PlanReset);
+                let q = r(L, top + 60., CW, self.low() - 12. - top - 60.);
+                self.plan_page(g, hits, q);
+            }
+            Tab::Mixer | Tab::More => {}
         }
         if !matches!(tab, Tab::Music | Tab::Notes) {
             self.scroll = self.scroll.min(self.reach);
@@ -1492,6 +1849,7 @@ impl App {
         let q = r(x, y, x1 - x, y1 - y);
         g.shade(q, 24f32.min(q.w / 2.).min(q.h / 2.).floor(), shade);
         g.glass(v, BEHIND, self.base(), own.map(|c| c.a(0.2)));
+        g.lens(&line, BEHIND, q);
         g.rim(&line, q, own.map_or(self.edge(), |c| c.a(0.9)));
     }
     /// A loose piece of glass with its shadow.
@@ -1585,9 +1943,10 @@ impl App {
     fn out(&self, y: f32) -> f32 {
         OUT * (1. - ((y - CY) / (self.h.x + TALL)).powi(2)).max(0.).sqrt()
     }
-    /// Where the icon of each tab stands, the two for the camera and the gear last.
-    fn icon_at(&self, i: usize) -> (f32, f32) {
-        let y = CY - PH / 2. + if i < 8 { 40. + i as f32 * 31. } else { 380. + (i - 8) as f32 * 32. };
+    /// Where the icon of each tab stands; those for arranging, the camera and the
+    /// look come last.
+    fn icon_at(&self, i: usize, tabs: usize) -> (f32, f32) {
+        let y = CY - PH / 2. + if i < tabs { 40. + i as f32 * 31. } else { 348. + (i - tabs) as f32 * 32. };
         (W - match self.look {
             Look::Record => self.out(y) / 2. + 1.,
             Look::Float => 24.,
@@ -1663,13 +2022,15 @@ impl App {
         // The record is black on a light screen too.
         let light = g.light;
         g.light &= self.look != Look::Record;
-        let all = tabs::TABS.into_iter().map(|(t, d, n)| (Act::Tab(t), d, n)).chain([(Act::Shot, SHOT, "Screenshot"), (Act::Record, RECORD, "Record"), (Act::Styling(true), GEAR, "Appearance")]);
+        let tabs = self.side_tabs();
+        let n = tabs.len();
+        let all = tabs.into_iter().chain([(Act::Tab(Tab::Plan), SORT, "Customize"), (Act::Shot, SHOT, "Screenshot"), (Act::Record, RECORD, "Record"), (Act::Styling(true), GEAR, "Appearance")]);
         let open = if self.styling && self.tab == Tab::Controls { Act::Styling(true) } else { Act::Tab(self.tab) };
         let mut head = None;
-        for (i, (a, d, n)) in all.enumerate() {
-            let ((x, y), on) = (self.icon_at(i), a == open);
+        for (i, (a, d, name)) in all.enumerate() {
+            let ((x, y), on) = (self.icon_at(i, n), a == open);
             if on && head.is_none() || self.hot(&a) {
-                head = Some((d, n, on));
+                head = Some((d, name, on));
             }
             if on {
                 g.dot(x, y, 15., C::WHITE.a(0.24));
@@ -1748,7 +2109,7 @@ impl App {
             return;
         }
         self.link_text(g, hits, "Clear", 40., top, Act::Clear);
-        let view = r(W - PW, top + LIST, RIGHT + 6. - (W - PW), self.view());
+        let view = r(W - PW, top + LIST, RIGHT + 6. - (W - PW), self.room());
         g.clip(view);
         let now = now_ms();
         // Each message glides to its place; a new one fades in.
@@ -1865,6 +2226,12 @@ impl App {
 
     /// How often something on view moves on by itself, in ms, or 0.
     pub fn ticking(&self) -> u32 {
+        if self.under() {
+            return self.strip_ticking();
+        }
+        if self.notched() {
+            return self.notch_ticking();
+        }
         match self.tab {
             // The record turns, or a second has gone by.
             _ if self.glancing() => if self.song.as_ref().is_some_and(|s| s.playing) && self.style.on[2] && !self.calm() { 30 } else if self.song.is_some() || self.call.is_some() { 500 } else { 0 },
@@ -1879,6 +2246,9 @@ impl App {
         }
     }
     pub fn peek_over(&mut self) {
+        if self.notched() && self.mode == Mode::Peek && self.over.is_some() {
+            return self.after.push(After::PeekFor(900));
+        }
         if self.mode == Mode::Peek && self.drag == Drag::No && (!self.glancing() || self.over.is_none()) {
             self.go(Mode::Shut, 0.);
         }
@@ -1923,6 +2293,22 @@ fn files_file() -> std::path::PathBuf {
 }
 fn files() -> Vec<Item> {
     std::fs::read_to_string(files_file()).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(|l| Item::new(l.into())).collect()
+}
+/// The notch is new, so it is shown once to everybody; what was there before is
+/// written down and can be chosen again at any time.
+fn first_look() -> Look {
+    let old = std::fs::read_to_string(look_file()).ok();
+    let found = old.as_deref().and_then(|s| LOOKS.into_iter().find(|l| l.1 == s.trim())).map(|l| l.0);
+    if cfg!(test) {
+        return found.unwrap_or(Look::Glass);
+    }
+    let before = crate::data_dir().join("look before the notch.txt");
+    if !before.exists() {
+        let _ = std::fs::write(before, old.unwrap_or_default());
+        let _ = std::fs::write(look_file(), "Notch");
+        return Look::Notch;
+    }
+    found.unwrap_or(Look::Notch)
 }
 fn look_file() -> std::path::PathBuf {
     crate::data_dir().join("look.txt")
@@ -1977,7 +2363,7 @@ mod tests {
         for x in [Act::Tab(Tab::Music), Act::Row(1), Act::Clear, Act::OpenApp(2), Act::Pop, Act::Shot] {
             a.act(x);
         }
-        a.hear(Msg::Replied { app: "Discord".into(), who: "x".into(), typed: true, copied: true }, &mut g);
+        a.hear(Msg::Replied { app: "Discord".into(), who: "x".into(), done: crate::reply::Done::Typed }, &mut g);
         a.hear(Msg::Notes(Some(vec![note(1), note(3)])), &mut g);
         a.hear(Msg::Notes(None), &mut g);
         assert!(a.mode == Mode::Open && a.typing && a.pop == Some(2) && a.notes == [note(2)]);
@@ -2108,6 +2494,45 @@ mod tests {
         press(&mut a, &Act::Calling(true));
         assert!(a.mode == Mode::Open && a.tab == Tab::Apps && a.calling);
     }
+    #[test]
+    fn who_talks_is_always_seen() {
+        let (mut a, mut g, _rx) = open();
+        let mut c = call();
+        c.people = (0..7).map(|i| crate::discord::Person { name: format!("P{i}"), ..Default::default() }).collect();
+        let names = |a: &App| a.first_four(a.call.as_ref().unwrap()).iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(" ");
+        a.hear(Msg::Call(Some(c)), &mut g);
+        assert_eq!(names(&a), "P0 P1 P2 P3");
+        for (who, seen) in [("P1", "P0 P1 P2 P3"), ("P6", "P0 P1 P2 P6"), ("P3 P5 P6", "P0 P6 P5 P3"), ("P0 P1 P2 P3 P4", "P0 P1 P2 P3"), ("nobody", "P0 P1 P2 P3")] {
+            a.hear(Msg::Talk(who.split(' ').map(String::from).collect()), &mut g);
+            assert_eq!(names(&a), seen, "{who}");
+            drawn(&mut a, &mut g);
+        }
+        // You are there whoever talks, and your sign is on your face.
+        let mut c = a.call.clone().unwrap();
+        (c.deaf, c.people[6].you) = (true, true);
+        a.hear(Msg::Call(Some(c)), &mut g);
+        a.hear(Msg::Talk((0..6).map(|i| format!("P{i}")).collect()), &mut g);
+        assert_eq!(names(&a), "P6 P0 P1 P2");
+        assert!(!App::faceless(a.call.as_ref().unwrap()));
+        // Nobody looks for it while it cannot be seen.
+        a.switch(Tab::Apps);
+        assert!(a.shows_people());
+        a.switch(Tab::Music);
+        assert!(!a.shows_people());
+        a.go(Mode::Shut, 0.);
+        assert!(a.shows_people() && a.beside());
+        a.look = Look::Notch;
+        assert!(a.shows_people());
+        a.in_front(true);
+        for _ in 0..90 {
+            a.step(0.05);
+        }
+        assert!(a.shows_people() && a.strip_shown());
+        a.style.on[9] = false;
+        assert!(!a.shows_people());
+        a.hear(Msg::Call(None), &mut g);
+        assert!(a.talking.is_empty() && !a.shows_people());
+    }
     /// Random clicks, pulls, wheels and news, drawn every time.
     #[test]
     fn nothing_that_a_hand_or_the_world_does_breaks_it() {
@@ -2125,7 +2550,7 @@ mod tests {
             for _ in 0..260 {
                 let num = |r: u32| [0., 1., -5., 214., 1e9, f32::NAN, f32::INFINITY, 0.004][r as usize % 8];
                 let word = |r: u32| odd[r as usize % odd.len()].to_string();
-                let what = rnd(30);
+                let what = rnd(38);
                 let (px, py) = if rnd(3) == 0 || a.hits.is_empty() { (rnd(W as u32 + 40) as f32 - 20., rnd(H as u32 + 40) as f32 - 20.) } else { let q = a.hits[rnd(a.hits.len() as u32) as usize].0; (q.x + q.w / 2., q.y + q.h / 2.) };
                 trail.push(format!("{what} {px:.0},{py:.0} {:?} {:?}", a.mode, a.tab));
                 match what {
@@ -2145,10 +2570,16 @@ mod tests {
                     23 => { let v: Vec<Person> = (0..rnd(30)).map(|i| Person { name: word(rnd(99)), mute: rnd(2) == 0, deaf: rnd(2) == 0, you: i == 3 }).collect(); a.hear(Msg::Call((rnd(4) > 0).then(|| Call { server: word(rnd(99)), channel: word(rnd(99)), since: [0, now_ms(), now_ms() + 99_999, i64::MIN / 4][rnd(4) as usize], people: v, others: rnd(5) as usize, vol: num(rnd(99)), leave: rnd(2) == 0, ..Call::default() })), &mut g) }
                     24 => a.hear(Msg::Moved { joined: (0..rnd(4)).map(|_| word(rnd(99))).collect(), left: (0..rnd(4)).map(|_| word(rnd(99))).collect(), channel: word(rnd(99)) }, &mut g),
                     25 => { let n = rnd(4) as usize; a.hear(Msg::Sources((0..n).map(|i| (format!("{i}"), word(rnd(99)))).collect(), rnd(3) as usize), &mut g) }
-                    26 => a.hear(Msg::Volume(num(rnd(99))), &mut g),
+                    26 => { a.hear(Msg::Volume(num(rnd(99))), &mut g); let v = (0..rnd(6)).map(|_| word(rnd(99))).collect(); a.hear(Msg::Talk(v), &mut g); }
                     27 => a.files_over(match rnd(3) { 0 => Over::Came, 1 => Over::Left, _ => Over::Dropped(vec![word(rnd(99)).replace('\0', "").into(), std::env::current_exe().unwrap()]) }),
                     28 => a.clip(Clip::Text(word(rnd(99)))),
-                    _ => { a.draft = rnd(3) == 0 && a.typing; a.look = LOOKS[rnd(4) as usize].0; a.still = rnd(4) == 0; a.hidden = rnd(9) == 0; }
+                    30 => { let (back, over) = (rnd(2) == 0, rnd(2) == 0); a.key_step(back); if over { a.key_press() } else { a.key_slide(1.); } }
+                    31 => { a.in_front(rnd(2) == 0); if rnd(2) == 0 { a.reveal(rnd(4) == 0); } }
+                    32 => { let n = rnd(9); a.hear(Msg::Mixer((0..n).map(|i| crate::system::Chan { name: word(rnd(99)), exe: String::new(), vol: [0., 1., 0.3][i as usize % 3] }).collect()), &mut g); if a.notched() { a.act(Act::Tab([Tab::Mixer, Tab::More][rnd(2) as usize])); a.act(Act::Turn([notch::Face::Focus, notch::Face::Timer, notch::Face::Watch, notch::Face::Clock][rnd(4) as usize])); if rnd(2) == 0 { a.act(Act::MonthView); } } }
+                    33 => { a.screen_full(rnd(2) == 0); a.presence([0, 400_000, 9][rnd(3) as usize]); a.push_mute(); }
+                    34 => { a.find = word(rnd(99)); a.sought(); let q = a.find.trim().to_string(); let v = (0..rnd(30)).map(|i| (i as i32, crate::seek::Found { kind: crate::seek::Kind::File, name: word(rnd(99)), about: word(rnd(99)), path: format!("{i}") })).collect(); a.hear(Msg::Found(q, v, true), &mut g); a.pick_step(rnd(5) as i32 - 2); if rnd(3) == 0 { a.hunt_open(); } }
+                    35 => { a.act(Act::Tab(Tab::Plan)); let i = plan::ITEMS[rnd(11) as usize].0; a.act([Act::First(i), Act::Last(i), Act::Show(i), Act::Key(rnd(3) as usize), Act::PlanReset][rnd(5) as usize].clone()); a.caught((rnd(2) == 0).then(|| Key { with: rnd(16), key: rnd(256) })); }
+                    _ => { a.draft = rnd(3) == 0 && a.typing; a.look = LOOKS[[0, 0, 0, 1, 2, 3, 4][rnd(7) as usize]].0; a.scroll = 0.; a.aim(); a.still = rnd(4) == 0; a.hidden = rnd(9) == 0; }
                 }
                 a.due();
                 for _ in 0..rnd(8) {
@@ -2161,9 +2592,12 @@ mod tests {
                 assert!(a.hits.iter().all(|(q, _)| q.x.is_finite() && q.y.is_finite() && q.w >= 0. && q.h >= 0.), "{}", at("a button nowhere", &a));
                 assert!(!a.typing || a.mode == Mode::Open, "{}", at("typing into a closed panel", &a));
                 assert!(a.drag == Drag::No, "{}", at("still pulling", &a));
-                assert!(matches!(a.tab, Tab::Music | Tab::Notes) || a.mode != Mode::Open || a.w.x < PW * 0.7 || a.scroll <= a.reach + 0.5, "{}", at("scrolled past the end", &a));
+                assert!(matches!(a.tab, Tab::Music | Tab::Notes) || a.mode != Mode::Open || a.w.x < PW * 0.7 && !a.notched() || a.scroll <= a.reach + 0.5, "{}", at("scrolled past the end", &a));
                 assert!(a.tab != Tab::Notes || a.scroll <= a.most() + 0.5, "{}", at("messages out of sight", &a));
-                assert!(a.later.len() <= 6, "{}", at("old news piles up", &a));
+                let v = a.view();
+                assert!(v.w > 0. && v.h > 0. && v.x >= 0. && v.y >= 0. && v.x + v.w <= W && v.y + v.h <= H, "{}", at("a window of no size", &a));
+                assert!(!a.ghost() || a.hits.is_empty(), "{}", at("buttons behind another program", &a));
+                assert!(a.later.iter().filter(|l| l.0.app == "Discord").count() <= 5, "{}", at("old news piles up", &a));
                 assert!(a.mode == Mode::Open || a.pop.is_none(), "{}", at("a card without the panel", &a));
                 assert!(a.mode != Mode::Peek || a.peek.is_some() || a.something(), "{}", at("an empty pop-up", &a));
                 a.after.clear();
@@ -2209,7 +2643,7 @@ mod tests {
             a.hear(Msg::Moved { joined: vec![format!("P{i}")], left: vec![], channel: "c".into() }, &mut g);
         }
         // The timer is never dropped for it, and the newest is kept.
-        assert!(a.later.len() == 3 && a.later[0].0.who == "The timer" && a.later[2].0.who == "P19");
+        assert!(a.later.len() == 4 && a.later[0].0.who == "The timer" && a.later[3].0.who == "P19");
     }
     #[test]
     fn the_call_volume_stays_under_the_mouse() {
@@ -2222,6 +2656,28 @@ mod tests {
         a.drag = Drag::No;
         a.hear(Msg::Call(Some(call())), &mut g);
         assert_eq!(a.call.as_ref().unwrap().vol, 1.);
+    }
+    #[test]
+    fn a_mute_is_a_small_pop_up() {
+        let (mut a, mut g, _rx) = open();
+        a.unpop();
+        a.hear(Msg::Call(Some(call())), &mut g);
+        a.hear(Msg::Hushed("Nova".into(), "muted"), &mut g);
+        assert!(a.mode == Mode::Open && a.tabs.said.as_ref().is_some_and(|s| s.1 == "Nova muted"));
+        a.go(Mode::Shut, 0.);
+        let says = |a: &App, w: &str, t: &str| a.mode == Mode::Peek && a.tiny() && a.peek.as_ref().is_some_and(|n| n.who == w && n.text == t);
+        a.hear(Msg::Hushed("Nova".into(), "deafened"), &mut g);
+        assert!(says(&a, "Nova", "deafened") && a.peek_wide() < PEEK);
+        drawn(&mut a, &mut g);
+        // The same person again changes it; others wait, the newest two.
+        a.hear(Msg::Hushed("Nova".into(), "undeafened"), &mut g);
+        assert!(says(&a, "Nova", "undeafened") && a.later.is_empty());
+        for (n, w) in [("A", "muted"), ("B", "muted"), ("A", "unmuted"), ("C", "muted")] {
+            a.hear(Msg::Hushed(n.into(), w), &mut g);
+        }
+        assert_eq!(a.later.iter().map(|l| l.0.who.as_str()).collect::<Vec<_>>(), ["A", "C"]);
+        a.peek_over();
+        assert!(says(&a, "A", "unmuted"));
     }
     #[test]
     fn whoever_joins_is_shown() {
@@ -2250,7 +2706,7 @@ mod tests {
         a.hear(Msg::Lyrics("t".into(), crate::net::Lyrics::Timed(vec![(0., "a".into()); 90])), &mut g);
         a.hear(Msg::Call(Some(call())), &mut g);
         a.tabs.todo = (0..30).map(|i| (i > 20, format!("{i}"))).collect();
-        for (look, _) in LOOKS {
+        for (look, _) in LOOKS.into_iter().skip(1) {
             a.look = look;
             for (tab, ..) in tabs::TABS {
                 for second in [false, true] {

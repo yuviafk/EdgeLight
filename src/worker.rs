@@ -31,6 +31,8 @@ pub enum Cmd {
     Dismiss(u32),
     Clear,
     Volume(f32),
+    /// How loud one app is, by its name.
+    Level(String, f32),
     /// The tab on view.
     Look(Tab),
     Bright(f32),
@@ -50,6 +52,14 @@ pub enum Cmd {
     /// Open a file with its own program.
     OpenFile(String),
     Town(String),
+    /// Find this on the whole computer.
+    Seek(String),
+    /// Show a file in its folder.
+    InFolder(String),
+    /// The running programs, once.
+    List,
+    /// The song is followed also while the panel is closed, for its words.
+    Follow(bool),
     Open { app: String, aumid: String, who: String },
     Reply { app: String, aumid: String, who: String, text: String },
 }
@@ -92,6 +102,8 @@ pub enum Msg {
     /// The words of the song with this title.
     Lyrics(String, Lyrics),
     Sky(Sky),
+    /// Every app that can be heard, and how loud it is.
+    Mixer(Vec<system::Chan>),
     States(States),
     Programs(Vec<Proc>),
     /// The picture of a person, by `photos::key`.
@@ -101,11 +113,19 @@ pub enum Msg {
     Call(Option<crate::discord::Call>),
     /// Who came into the call and who went, and the channel.
     Moved { joined: Vec<String>, left: Vec<String>, channel: String },
+    /// What is behind the open panel now.
+    Behind(crate::gfx::Pix),
+    /// Somebody else in the call is now muted, unmuted, deafened or undeafened.
+    Hushed(String, &'static str),
+    /// What was found for these words, the best first, and whether that is all.
+    Found(String, Vec<(i32, crate::seek::Found)>, bool),
+    /// The names of those who talk right now.
+    Talk(Vec<String>),
     /// Everything that plays, by its id and name, and which one is shown.
     Sources(Vec<(String, String)>, usize),
     Volume(f32),
     Bands(ear::Bands),
-    Replied { app: String, who: String, typed: bool, copied: bool },
+    Replied { app: String, who: String, done: reply::Done },
 }
 
 /// Makes a copied picture small; a full screen takes a moment.
@@ -128,17 +148,21 @@ const EPOCH: i64 = 116_444_736_000_000_000;
 struct State {
     hwnd: isize,
     hearing: bool,
+    follow: bool,
     /// The source that was chosen by hand, which music apps played the last
     /// time, and what was told.
     pinned: Option<String>,
     played: HashSet<String>,
     sources: (Vec<(String, String)>, usize),
     shown: bool,
+    mixer: Vec<system::Chan>,
     tab: Tab,
     awake: bool,
     states: Option<States>,
     states_at: Option<Instant>,
     sky_at: Option<Instant>,
+    /// When the song was told.
+    song_at: Instant,
     /// The song whose words were asked for, and how long to wait for its length.
     sung: String,
     /// The song of the last look.
@@ -156,7 +180,7 @@ struct State {
     told: bool,
     /// The last trouble with notifications, and with people's pictures.
     odd: String,
-    faces_odd: &'static str,
+    faces_odd: HashSet<String>,
     faces: HashSet<u32>,
     /// The website of each note that came through a browser.
     sites: HashMap<u32, photos::Site>,
@@ -167,12 +191,15 @@ struct State {
 pub fn run(hwnd: isize, rx: &Receiver<Cmd>) {
     let (call, calls) = std::sync::mpsc::channel();
     std::thread::spawn(move || crate::discord::run(hwnd, &calls));
+    let (seek, seeks) = std::sync::mpsc::channel();
+    std::thread::spawn(move || crate::seek::run(hwnd, &seeks));
     let (tx, rest) = std::sync::mpsc::channel();
     std::thread::spawn(move || work(hwnd, &rest));
     // Muting must not wait for lyrics or the list of programs.
     while let Ok(c) = rx.recv() {
         let _ = match c {
             Cmd::Call(d) => call.send(d).is_ok(),
+            Cmd::Seek(q) => seek.send(q).is_ok(),
             c => tx.send(c).is_ok(),
         };
     }
@@ -181,17 +208,19 @@ fn work(hwnd: isize, rx: &Receiver<Cmd>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let mut s = State { hwnd, hearing: false, pinned: None, played: HashSet::new(), sources: (vec![], 0), shown: false, tab: Tab::Notes, awake: false, states: None, states_at: None, sky_at: None, sung: String::new(), last: String::new(), sung_wait: 0, media: None, listener: listener(), notes: None, song: None, volume: -1., art_for: String::new(), art_tries: 0, logos: HashSet::new(), told: false, odd: String::new(), faces_odd: "", faces: HashSet::new(), sites: HashMap::new(), tries: HashMap::new() };
+    let mut s = State { hwnd, hearing: false, follow: false, pinned: None, played: HashSet::new(), sources: (vec![], 0), shown: false, mixer: vec![], tab: Tab::Notes, awake: false, states: None, states_at: None, sky_at: None, song_at: Instant::now(), sung: String::new(), last: String::new(), sung_wait: 0, media: None, listener: listener(), notes: None, song: None, volume: -1., art_for: String::new(), art_tries: 0, logos: HashSet::new(), told: false, odd: String::new(), faces_odd: HashSet::new(), faces: HashSet::new(), sites: HashMap::new(), tries: HashMap::new() };
     log(if s.listener.is_some() { "notifications: allowed" } else { "notifications: not available" });
     let mut next = Instant::now();
     loop {
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
-            Ok(c) => for c in newest(c, rx, |a, b| matches!((a, b), (Cmd::Volume(_), Cmd::Volume(_)) | (Cmd::Bright(_), Cmd::Bright(_)))) {
-                if matches!(c, Cmd::Shown(true) | Cmd::Look(_) | Cmd::Press(..) | Cmd::Glance | Cmd::Source(_) | Cmd::Hear(_)) {
+            Ok(c) => for c in newest(c, rx, |a, b| matches!((a, b), (Cmd::Volume(_), Cmd::Volume(_)) | (Cmd::Bright(_), Cmd::Bright(_))) || matches!((a, b), (Cmd::Level(x, _), Cmd::Level(y, _)) if x == y)) {
+                if matches!(c, Cmd::Shown(true) | Cmd::Look(_) | Cmd::Press(..) | Cmd::Glance | Cmd::Source(_) | Cmd::Hear(_) | Cmd::Follow(true)) {
                     next = Instant::now();
                 }
                 // The player needs a moment; then it is asked what it really did.
                 if matches!(c, Cmd::Media(..)) {
+                    // Told again in any case: the panel has already shown what was asked for.
+                    s.song = None;
                     next = Instant::now() + Duration::from_millis(350);
                 }
                 if let Err(e) = s.act(c) {
@@ -200,7 +229,7 @@ fn work(hwnd: isize, rx: &Receiver<Cmd>) {
             }
             Err(RecvTimeoutError::Timeout) => {
                 s.look();
-                next = Instant::now() + Duration::from_millis(if s.shown { 1000 } else { 2500 });
+                next = Instant::now() + Duration::from_millis(1000);
             }
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -297,6 +326,7 @@ impl State {
                 self.tab = t;
                 self.states_at = None;
             }
+            Cmd::Level(n, k) => system::set_level(&n, k)?,
             Cmd::Bright(k) => system::set_brightness(k),
             Cmd::Press(c, on) => {
                 system::press(c, on, &mut self.awake);
@@ -308,7 +338,21 @@ impl State {
             Cmd::Source(id) => self.pinned = Some(id),
             Cmd::Hear(on) => self.hearing = on,
             // Goes to its own thread.
-            Cmd::Call(_) => {}
+            Cmd::Call(_) | Cmd::Seek(_) => {}
+            Cmd::InFolder(p) => drop(std::thread::spawn(move || crate::seek::show_in_folder(&p))),
+            Cmd::List => {
+                // For the search: what runs, with its icons.
+                let v = system::programs();
+                for p in v.iter().filter(|p| !p.exe.is_empty() && !p.windows.is_empty()) {
+                    if self.logos.insert(p.exe.clone()) {
+                        if let Ok(x) = system::shown(&p.exe, 64, true) {
+                            post(self.hwnd, Msg::Logo(p.exe.clone(), x));
+                        }
+                    }
+                }
+                post(self.hwnd, Msg::Programs(v));
+            }
+            Cmd::Follow(on) => self.follow = on,
             Cmd::OpenFile(p) => unsafe {
                 windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(p), None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL);
             },
@@ -346,8 +390,8 @@ impl State {
             Cmd::Reply { app, aumid, who, text } => {
                 let hwnd = self.hwnd;
                 std::thread::spawn(move || {
-                    let (typed, copied) = reply::send(hwnd, &app, &aumid, &who, &text);
-                    post(hwnd, Msg::Replied { app, who, typed, copied });
+                    let done = reply::send(hwnd, &app, &aumid, &who, &text);
+                    post(hwnd, Msg::Replied { app, who, done });
                 });
             }
         }
@@ -371,11 +415,16 @@ impl State {
             self.last = key;
             self.sung.clear();
         }
-        if self.song.as_ref() != Some(&s) {
+        // While it plays on as expected there is no news.
+        if !self.song.as_ref().is_some_and(|old| plays_on(old.as_ref(), s.as_ref(), self.song_at.elapsed().as_secs_f32())) {
+            self.song_at = Instant::now();
             self.song = Some(s.clone());
             post(self.hwnd, Msg::Song(s.clone()));
         }
         if !self.shown {
+            if let (true, Some(s)) = (self.follow, &s) {
+                self.sing(s);
+            }
             return;
         }
         let old = |t: Option<Instant>, s: u64| t.is_none_or(|t| t.elapsed().as_secs() >= s);
@@ -385,6 +434,20 @@ impl State {
             if s != self.states {
                 self.states.clone_from(&s);
                 s.map(|s| post(self.hwnd, Msg::States(s)));
+            }
+        }
+        if self.tab == Tab::Mixer {
+            let v = system::mixer().unwrap_or_default();
+            for c in v.iter().filter(|c| !c.exe.is_empty()) {
+                if self.logos.insert(c.exe.clone()) {
+                    if let Ok(x) = system::shown(&c.exe, 64, true) {
+                        post(self.hwnd, Msg::Logo(c.exe.clone(), x));
+                    }
+                }
+            }
+            if v != self.mixer {
+                self.mixer.clone_from(&v);
+                post(self.hwnd, Msg::Mixer(v));
             }
         }
         if self.tab == Tab::Apps && old(self.states_at, 2) {
@@ -467,7 +530,7 @@ impl State {
     /// Asks once for the words of each song.
     fn sing(&mut self, s: &Song) {
         let key = format!("{}\n{}", s.title, s.artist);
-        if self.sung == key || self.tab != Tab::Music {
+        if self.sung == key || self.tab != Tab::Music && !self.follow {
             return;
         }
         // A new song has no length for a moment, and the words depend on it.
@@ -489,7 +552,7 @@ impl State {
         self.tries.retain(|id, _| v.iter().any(|n| n.id == *id));
         self.sites.retain(|id, _| v.iter().any(|n| n.id == *id));
         self.faces.retain(|id| v.iter().any(|n| n.id == *id));
-        let new: Vec<&Note> = v.iter().filter(|n| !self.faces.contains(&n.id) && self.tries.get(&n.id).is_none_or(|t| *t < 3)).collect();
+        let new: Vec<&Note> = v.iter().filter(|n| !self.faces.contains(&n.id) && self.tries.get(&n.id).is_none_or(|t| *t < 7)).collect();
         let found = if new.is_empty() { Vec::new() } else { photos::find(&new) };
         for (n, (p, site)) in new.iter().zip(found) {
             if let Some(s) = site {
@@ -505,8 +568,7 @@ impl State {
                 Err(e) => e,
             };
             // Only what went wrong, never who wrote.
-            if self.faces_odd != what {
-                self.faces_odd = what;
+            if self.faces_odd.insert(format!("{} {what}", n.app)) {
                 log(&format!("photo from {}: {what}", n.app));
             }
         }
@@ -638,10 +700,18 @@ impl State {
                 post(self.hwnd, Msg::Art(Some(b)));
             }
         }
-        Ok(Some(Song { title, artist, len: len.max(0.) as f32, at: at.clamp(0., len.max(0.)).round() as f32, playing }))
+        Ok(Some(Song { title, artist, len: len.max(0.) as f32, at: at.clamp(0., len.max(0.)) as f32, playing }))
     }
 }
 
+/// Whether the song of `secs` seconds ago is now where it has to be.
+fn plays_on(old: Option<&Song>, new: Option<&Song>, secs: f32) -> bool {
+    match (old, new) {
+        (None, None) => true,
+        (Some(o), Some(n)) => (&o.title, &o.artist, o.playing) == (&n.title, &n.artist, n.playing) && (o.len - n.len).abs() < 0.5 && ((o.at + if o.playing { secs } else { 0. }).min(o.len.max(0.)) - n.at).abs() < 0.3,
+        _ => false,
+    }
+}
 pub fn now() -> i64 {
     let f = unsafe { GetSystemTimeAsFileTime() };
     (i64::from(f.dwHighDateTime) << 32) | i64::from(f.dwLowDateTime)
@@ -744,6 +814,16 @@ mod tests {
             tx.send(n).unwrap();
         }
         assert_eq!(newest(0, &rx, |a, b| a % 2 == 0 && b % 2 == 0), [4, 5, 8]);
+    }
+    #[test]
+    fn a_song_is_told_again_only_when_something_changed() {
+        let s = |at, playing| Song { title: "t".into(), artist: "a".into(), len: 200., at, playing };
+        let (a, later) = (s(10., true), s(15.1, true));
+        assert!(plays_on(Some(&a), Some(&later), 5.) && plays_on(None, None, 9.));
+        // Another place, paused, another song, over.
+        assert!(!plays_on(Some(&a), Some(&s(40., true)), 5.) && !plays_on(Some(&a), Some(&s(15., false)), 5.) && !plays_on(Some(&a), None, 5.));
+        assert!(plays_on(Some(&s(10., false)), Some(&s(10., false)), 99.) && plays_on(Some(&a), Some(&s(200., true)), 500.));
+        assert!(!plays_on(Some(&a), Some(&Song { title: "u".into(), ..later }), 5.));
     }
     #[test]
     fn a_video_does_not_push_the_music_away() {

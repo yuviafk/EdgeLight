@@ -153,7 +153,7 @@ impl App {
 
     /// A record with the cover on its label. The needle comes down when the
     /// music starts and moves inwards with the song.
-    fn deck(&mut self, g: &mut Gfx, cx: f32, cy: f32, playing: bool, k: Option<f32>) {
+    pub(super) fn deck(&mut self, g: &mut Gfx, cx: f32, cy: f32, playing: bool, k: Option<f32>) {
         self.tabs.arm.to = k.map_or(REST, |k| FIRST + (LAST - FIRST) * k);
         let deg = self.tabs.spin(playing, self.calm());
         for (o, a) in [(9f32, 0.07), (5., 0.1), (2., 0.16)] {
@@ -268,7 +268,7 @@ impl App {
 
     /// Where the music comes from, when there is more than one thing playing.
     /// A press goes on to the next.
-    fn source(&self, g: &mut Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32) {
+    pub(super) fn source(&self, g: &mut Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32) {
         let (all, i) = &self.sources;
         let Some((id, name)) = all.get(*i).filter(|_| all.len() > 1) else { return };
         let (q, a) = (r(x, y, 92., 24.), Act::Source);
@@ -418,10 +418,11 @@ impl App {
         self.step_button(g, hits, PREV, RIGHT - 48., top + 309., Act::Prev);
         self.step_button(g, hits, NEXT, RIGHT - 12., top + 309., Act::Next);
         let vy = top + 346.;
-        g.text(&clock(at), r(L, vy - 9., 36., 18.), 11.5, false, Al::Left, C::WHITE.a(0.6));
-        g.text(&clock(s.len), r(RIGHT - 36., vy - 9., 36., 18.), 11.5, false, Al::Right, C::WHITE.a(0.6));
-        g.icon(VOL, L + 50., vy, 16., C::WHITE.a(0.6), false);
-        self.tabs.vol_at = self.slider(g, hits, L + 68., vy, CW - 114., self.vol, C::WHITE.a(0.8), Act::Vol);
+        let t = if s.len >= 3600. { 50. } else { 36. };
+        g.text(&clock(at), r(L, vy - 9., t, 18.), 11.5, false, Al::Left, C::WHITE.a(0.6));
+        g.text(&clock(s.len), r(RIGHT - t, vy - 9., t, 18.), 11.5, false, Al::Right, C::WHITE.a(0.6));
+        g.icon(VOL, L + t + 14., vy, 16., C::WHITE.a(0.6), false);
+        self.tabs.vol_at = self.slider(g, hits, L + t + 32., vy, CW - 2. * t - 42., self.vol, C::WHITE.a(0.8), Act::Vol);
         if let Lyrics::Timed(_) = self.tabs.lyrics {
             self.words(g, hits, r(L, top + 366., CW, 96.), at, false);
         }
@@ -450,7 +451,7 @@ impl App {
 
     /// Words that move along with the song. The line being sung stays at the
     /// same height; the others go past it.
-    fn words(&mut self, g: &mut Gfx, hits: &mut Vec<(R, Act)>, view: R, at: f32, big: bool) {
+    pub(super) fn words(&mut self, g: &mut Gfx, hits: &mut Vec<(R, Act)>, view: R, at: f32, big: bool) {
         let (size, side, gap) = if big { (19., 15., 9.) } else { (16., 14., 3.) };
         let timed = matches!(self.tabs.lyrics, Lyrics::Timed(_));
         let n = self.tabs.lines();
@@ -493,7 +494,8 @@ impl App {
             let on = timed && i == now;
             let a = if on || !timed { 1. } else { 0.42 + 0.35 * self.warm(&act) };
             let s = self.tabs.line(i).to_string();
-            g.verse(&s, r(view.x, y, view.w, h + 8.), if on { size } else { side }, on, C::WHITE.a(if timed { a } else { 0.85 }), view, soft);
+            let al = if self.notched() && big { Al::Mid } else { Al::Left };
+            g.verse(&s, r(view.x, y, view.w, h + 8.), (if on { size } else { side }, on, al), C::WHITE.a(if timed { a } else { 0.85 }), view, soft);
             if timed {
                 let y0 = y.max(view.y);
                 rows.push((r(view.x, y0, view.w, (y + h).min(view.y + view.h) - y0), act));
@@ -501,7 +503,8 @@ impl App {
         }
         g.unclip();
         hits.append(&mut rows);
-        if free && timed {
+        // The notch says it at its top.
+        if free && timed && !self.notched() {
             let a = Act::Follow;
             let q = r(view.x + view.w / 2. - 62., view.y + view.h - 30., 124., 26.);
             g.fill(q, 13., self.card());

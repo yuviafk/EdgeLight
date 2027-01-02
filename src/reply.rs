@@ -1,6 +1,8 @@
 //! Windows gives other apps no way to answer a notification. So the chat is
-//! opened in its own app and the words are put in its box. They are never
-//! sent from here: the person looks at them and presses Enter.
+//! opened in its own app and the words are put in its box. They are sent only
+//! when the box says by name that it is this person's and nothing else was in it.
+//! Otherwise the person looks at them and presses Enter.
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -8,7 +10,8 @@ use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
-use crate::hand::{kind, Hand, BOXES};
+use crate::hand::{self, kind, Hand, BOXES};
+use crate::{discord, system};
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -29,28 +32,129 @@ fn open(aumid: &str) {
     unsafe { ShellExecuteW(None, w!("open"), &p, None, None, SW_SHOWNORMAL) };
 }
 
-/// Puts the words into the chat's box. Returns whether that worked, and
-/// whether they are on the clipboard.
-pub fn send(hwnd: isize, app: &str, aumid: &str, who: &str, text: &str) -> (bool, bool) {
-    let _one = ONE.lock();
-    let key = find_chat(app, aumid, who);
-    // Again: something else may have been copied in the meantime.
-    let copied = copy(hwnd, text);
-    let typed = copied && key.is_some_and(|k| in_front(k) && at_box(false, who));
-    if typed {
-        chord(VK_V);
-        nap(150);
+/// While this is on, nobody else moves Discord's window.
+pub static BUSY: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Done {
+    Sent,
+    /// In the box, for the person to look at.
+    Typed,
+    Copied,
+    Not,
+}
+/// What was on the screen before, so that it can be again.
+struct Before {
+    window: Option<isize>,
+    discord: Option<isize>,
+    /// It was closed or small, and whether it was open unseen already.
+    away: bool,
+    unseen: bool,
+}
+impl Before {
+    fn now(app: &str) -> Self {
+        let discord = is_discord(app).then(discord::main_window).flatten();
+        let unseen = discord.is_some_and(system::is_unseen);
+        Self { window: system::worked_in(), discord, away: unseen || discord.is_some_and(system::is_away), unseen }
     }
-    (typed, copied)
+    /// Back to what was being done. Discord is closed again if it was.
+    fn back(&self) {
+        if let Some(w) = self.discord.filter(|_| self.away) {
+            if !self.unseen {
+                if system::is_unseen(w) { system::make_seen(w, true) } else { system::put_small(w) }
+            } else if !system::is_unseen(w) {
+                system::put_small(w);
+            }
+        }
+        if let Some(w) = self.window.filter(|w| Some(*w) != self.discord) {
+            system::to_front(w);
+        }
+    }
+    /// There is something to look at, so it has to be seen.
+    fn show(&self) {
+        if let Some(w) = self.discord {
+            system::make_seen(w, false);
+            system::to_front(w);
+        }
+    }
+}
+fn is_discord(app: &str) -> bool {
+    app.to_lowercase().contains("discord")
+}
+
+pub fn send(hwnd: isize, app: &str, aumid: &str, who: &str, text: &str) -> Done {
+    let _one = ONE.lock();
+    BUSY.store(true, SeqCst);
+    let (t, before) = (Instant::now(), Before::now(app));
+    let key = find_chat(app, aumid, who, before.discord.filter(|_| before.away && !in_channel(who)));
+    // Again: something else may have been copied in the meantime. With a space at
+    // the end no list of names or pictures opens that would take the Enter.
+    let copied = copy(hwnd, &format!("{text} "));
+    let done = if copied && key.is_some_and(|k| in_front(k) && at_box(false, who)) { put_in(who, text) } else if copied { Done::Copied } else { Done::Not };
+    crate::log(&format!("reply in {app}: {done:?} after {} ms; it was away: {}", t.elapsed().as_millis(), before.away));
+    if done == Done::Sent { before.back() } else { before.show() }
+    BUSY.store(false, SeqCst);
+    done
+}
+/// The box is the right one and has the keyboard.
+fn put_in(who: &str, text: &str) -> Done {
+    let Ok(h) = Hand::new() else { return Done::Copied };
+    let Ok(e) = h.focus() else { return Done::Copied };
+    let label = hand::label(&e);
+    let read = || hand::value(&e).map(|v| words(&v));
+    let was = read();
+    // An empty box may say what it is for.
+    let empty = was.as_ref().is_none_or(|v| v.is_empty() || *v == words(&label));
+    chord(VK_V);
+    let start: String = words(text).chars().take(24).collect();
+    let landed = if was.is_some() { wait_for(2500, || read().is_some_and(|v| v.contains(&start))) } else { nap(350); true };
+    let mine = || h.focus().is_ok_and(|f| names(&hand::label(&f), who));
+    let sure = empty && landed && names(&label, who) && mine();
+    if !sure {
+        crate::log(&format!("reply: not sent by itself; empty before: {empty}, can be read: {}, landed: {landed}, by name: {}", was.is_some(), names(&label, who)));
+        return Done::Typed;
+    }
+    nap(60);
+    tap(VK_RETURN);
+    if was.is_some() && !wait_for(2500, || read().is_none_or(|v| !v.contains(&start))) {
+        crate::log("reply: still in the box after Enter");
+        return Done::Typed;
+    }
+    nap(150);
+    Done::Sent
+}
+/// A name without the signs that nobody sees: apps add them or leave them out.
+fn plain(s: &str) -> String {
+    s.chars().filter(|c| *c == '\n' || !c.is_control() && !matches!(c, '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{2066}'..='\u{2069}' | '\u{fe0e}' | '\u{fe0f}')).collect::<String>().trim().to_lowercase()
+}
+/// Only letters and signs that can be seen, as apps add others.
+fn words(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace() && !c.is_control() && !matches!(c, '\u{feff}' | '\u{200b}'..='\u{200d}')).collect::<String>().to_lowercase()
 }
 pub fn open_chat(app: &str, aumid: &str, who: &str) {
     let _one = ONE.lock();
-    find_chat(app, aumid, who);
+    find_chat(app, aumid, who, None);
 }
 
-/// Opens the app and, where that is possible, this person's chat in it.
-fn find_chat(app: &str, aumid: &str, who: &str) -> Option<&'static str> {
-    open(aumid);
+/// Opens the app and, where that is possible, this person's chat in it. Discord
+/// is opened unseen if its window is given and was closed.
+fn find_chat(app: &str, aumid: &str, who: &str, closed: Option<isize>) -> Option<&'static str> {
+    let hidden = closed.is_some_and(|w| {
+        let ok = system::open_unseen(w);
+        ok && wait_for(900, || system::to_front(w))
+    });
+    if !hidden {
+        // Its own window is quicker and surer than starting the app once more.
+        let own = is_discord(app).then(|| closed.or_else(discord::main_window)).flatten();
+        if let Some(w) = own {
+            system::make_seen(w, false);
+            if system::is_away(w) || !wait_for(900, || system::to_front(w)) {
+                open(aumid);
+            }
+        } else {
+            open(aumid);
+        }
+    }
     // Many servers have a #general, and the search may pick the wrong one.
     if in_channel(who) {
         return None;
@@ -60,14 +164,14 @@ fn find_chat(app: &str, aumid: &str, who: &str) -> Option<&'static str> {
         a if a.contains("whatsapp") => ("whatsapp", VK_F),
         _ => return None,
     };
-    let until = Instant::now() + Duration::from_secs(8);
-    while !in_front(key) {
-        if Instant::now() > until {
-            return None;
-        }
-        nap(120);
+    if !wait_for(15_000, || in_front(key)) {
+        return None;
     }
-    nap(400);
+    if key == "discord" {
+        return in_discord(who).then_some(key);
+    }
+    let there = || in_front(key) && at_box(false, who);
+    nap(200);
     // Nothing is typed until the search box is seen to be the active one: in
     // a chat's own box, the name and Enter would be sent as a message.
     let searching = || in_front(key) && at_box(true, who);
@@ -76,13 +180,12 @@ fn find_chat(app: &str, aumid: &str, who: &str) -> Option<&'static str> {
     }
     // Apps made like websites only name their parts after the first question.
     // Where the box is always there, the keys are not needed.
-    let found = wait_for(600, searching) || {
+    let found = wait_for(300, searching) || {
         chord(find);
-        nap(250);
-        // A laptop with little memory needs its time. Discord would close its
-        // box again on a second press.
+        nap(150);
+        // A laptop with little memory needs its time.
         wait_for(3500, searching) || {
-            if key != "discord" && in_front(key) {
+            if in_front(key) {
                 chord(find);
             }
             wait_for(4500, searching)
@@ -93,14 +196,186 @@ fn find_chat(app: &str, aumid: &str, who: &str) -> Option<&'static str> {
         return None;
     }
     type_text(&chat_name(who));
-    nap(1000);
+    nap(900);
     if !searching() {
+        crate::log(&format!("chat in {app}: the search went away; {}", boxes()));
         return None;
     }
     tap(VK_RETURN);
-    let there = wait_for(5000, || in_front(key) && at_box(false, who));
-    crate::log(&format!("chat in {app}: {}", if there { "opened" } else { "searched, but the message box is not theirs or not there" }));
-    there.then_some(key)
+    let ok = wait_for(5000, there);
+    crate::log(&format!("chat in {app}: {}", if ok { "opened by searching".into() } else { format!("searched, but the message box is not theirs or not there; {}", boxes()) }));
+    ok.then_some(key)
+}
+
+/// Opens this person's chat in Discord, which is in front: from the list of
+/// chats if that is there, else by its search, which works on every page.
+fn in_discord(who: &str) -> bool {
+    let there = || in_front("discord") && at_box(false, who);
+    let (t, mut steps) = (Instant::now(), vec![]);
+    let mut ok = there();
+    for round in 0..2 {
+        if ok || !in_front("discord") {
+            break;
+        }
+        if round == 1 {
+            // Out of sight nothing can be clicked, so now it may be seen.
+            let w = front();
+            if system::is_unseen(w) {
+                system::make_seen(w, false);
+                wait_for(900, || system::to_front(w));
+            }
+        }
+        steps.push(clear());
+        ok = in_list(who) == Some(true) && wait_for(2500, there);
+        if !ok {
+            let s = by_search(who, round == 0);
+            steps.push(s);
+            ok = s.starts_with("opened") && wait_for(4000, there);
+        }
+        if !ok {
+            clear();
+            steps.push(go_home());
+            ok = in_list(who) == Some(true) && wait_for(4000, there);
+        }
+    }
+    crate::log(&format!("chat in Discord: {} after {} ms; {steps:?}; {}", if ok { "opened" } else { "not opened" }, t.elapsed().as_millis(), if ok { String::new() } else { boxes() }));
+    ok
+}
+fn front() -> isize {
+    unsafe { GetForegroundWindow() }.0 as isize
+}
+/// An open menu or search hides all the rest from others, so it is closed first.
+fn clear() -> &'static str {
+    let covered = || switcher_open() || Hand::new().and_then(|h| h.all(front(), &[hand::LINK, hand::ROW, hand::LEAF])).is_ok_and(|v| v.is_empty());
+    for done in ["nothing in the way", "closed a menu", "closed two menus"] {
+        if !covered() {
+            return done;
+        }
+        if in_front("discord") {
+            tap(VK_ESCAPE);
+        }
+        nap(350);
+    }
+    "something in the way"
+}
+fn by_search(who: &str, people: bool) -> &'static str {
+    let searching = || in_front("discord") && at_box(true, who);
+    chord(VK_K);
+    if !wait_for(2500, searching) {
+        // The button for it, should the keys do something else here.
+        let b = Hand::new().and_then(|h| h.all(front(), &[hand::BUTTON])).unwrap_or_default();
+        let b = b.iter().find(|(n, _)| ["search", "find or start a conversation"].contains(&plain(n).as_str()));
+        if !b.is_some_and(|(_, e)| hand::press(e).is_ok()) || !wait_for(2500, searching) {
+            return "no search box";
+        }
+    }
+    // With an @ Discord looks for people only, not for rooms of that name.
+    type_text(&format!("{}{}", if people { "@" } else { "" }, chat_name(who)));
+    nap(600);
+    let until = Instant::now() + Duration::from_millis(4000);
+    let found = loop {
+        match result(who) {
+            None if Instant::now() < until => nap(150),
+            r => break r,
+        }
+    };
+    let Some((e, first)) = found else { return "nobody of that name found" };
+    let shut = |ms| wait_for(ms, || !switcher_open());
+    // Enter takes the first one, if the search still has the keyboard.
+    if first && searching() {
+        tap(VK_RETURN);
+        if shut(1200) {
+            return "opened by Enter";
+        }
+    }
+    if hand::press(&e).is_ok() && shut(800) {
+        return "opened by pressing";
+    }
+    if click(&e) && shut(1500) {
+        return "opened by a click";
+    }
+    "the result could not be opened"
+}
+/// This person among the results of the search, and whether it is the first one.
+fn result(who: &str) -> Option<(hand::Thing, bool)> {
+    let h = Hand::new().ok()?;
+    let all = h.parts(&h.window(front()).ok()?, &[BOXES[0], BOXES[1], hand::ROW, hand::LEAF, hand::LINE]).ok()?;
+    let of = all.iter().find(|p| BOXES.contains(&p.kind) && is_switcher(&hand::label(&p.thing)))?.at;
+    let mut v: Vec<_> = all.iter().filter(|p| !BOXES.contains(&p.kind) && is_under(of, p.at)).collect();
+    v.sort_by_key(|p| p.at[1]);
+    let i = which(&v.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), who)?;
+    Some((v[i].thing.clone(), i == 0))
+}
+/// The results stand right below the box and are about as wide; what is on the
+/// page behind them is not.
+fn is_under(of: [i32; 4], at: [i32; 4]) -> bool {
+    at[1] >= of[1] + of[3] - 4 && at[3] > 8 && at[2] * 10 > of[2] * 8 && at[2] * 10 < of[2] * 12 && (at[0] - of[0]).abs() * 10 < of[2]
+}
+/// The one with just this name, or the first that has it in it. Whose chat it
+/// is gets checked again by its message box.
+fn which(names: &[&str], who: &str) -> Option<usize> {
+    let who = plain(&chat_name(who));
+    let just = |n: &&str| plain(n).split([',', '\n']).any(|s| s.trim() == who);
+    if who.is_empty() { None } else { names.iter().position(just).or_else(|| names.iter().position(|n| plain(n).contains(&who))) }
+}
+/// A real click, with the mouse back where it was after it.
+fn click(e: &hand::Thing) -> bool {
+    unsafe {
+        let (Ok(r), w) = (e.CurrentBoundingRectangle(), GetForegroundWindow()) else { return false };
+        let p = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+        if r.bottom - r.top < 4 || system::is_unseen(w.0 as isize) || GetAncestor(WindowFromPoint(p), GA_ROOT) != w {
+            return false;
+        }
+        let mut was = POINT::default();
+        let _ = GetCursorPos(&mut was);
+        let _ = SetCursorPos(p.x, p.y);
+        nap(60);
+        let b = |f| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: f, ..Default::default() } } };
+        put(&[b(MOUSEEVENTF_LEFTDOWN), b(MOUSEEVENTF_LEFTUP)]);
+        nap(60);
+        let _ = SetCursorPos(was.x, was.y);
+        true
+    }
+}
+/// To the page with the list of chats.
+fn go_home() -> &'static str {
+    let all = Hand::new().and_then(|h| h.all(front(), &[hand::LEAF, hand::LINK])).unwrap_or_default();
+    if let Some((_, e)) = all.iter().find(|(n, e)| plain(n).ends_with("direct messages") || kind(e) == hand::LEAF && hand::id(e).ends_with("home")) {
+        if hand::press(e).is_ok() && wait_for(1500, has_list) {
+            return "home by its button";
+        }
+        if click(e) && wait_for(2000, has_list) {
+            return "home by a click";
+        }
+    }
+    unsafe { ShellExecuteW(None, w!("open"), w!("discord://-/channels/@me"), None, None, SW_SHOWNORMAL) };
+    if wait_for(6000, || in_front("discord") && has_list()) { "home by its address" } else { "no way home" }
+}
+fn has_list() -> bool {
+    let w = unsafe { GetForegroundWindow() }.0 as isize;
+    Hand::new().and_then(|h| h.all(w, &[hand::LINK, hand::ROW, hand::LEAF])).is_ok_and(|v| v.iter().any(|(n, _)| n.to_lowercase().contains("(direct message)")))
+}
+fn switcher_open() -> bool {
+    let w = unsafe { GetForegroundWindow() }.0 as isize;
+    Hand::new().and_then(|h| h.all(w, BOXES)).is_ok_and(|v| v.iter().any(|(_, e)| is_switcher(&hand::label(e))))
+}
+/// Opens the chat from Discord's list of chats. None when there is no list yet.
+fn in_list(who: &str) -> Option<bool> {
+    let w = unsafe { GetForegroundWindow() }.0 as isize;
+    let v = Hand::new().and_then(|h| h.all(w, &[hand::LINK, hand::ROW, hand::LEAF])).ok().filter(|v| !v.is_empty())?;
+    let fit: Vec<_> = v.iter().filter(|(n, _)| is_chat_with(n, who)).collect();
+    // Two people of the same name are not guessed between. One entry can be a
+    // row and a link in it, both with the name.
+    let links: Vec<_> = fit.iter().filter(|(_, e)| kind(e) == hand::LINK).collect();
+    let one = if let [one] = links[..] { one } else if let [one] = &fit[..] { one } else { return Some(false) };
+    Some(hand::press(&one.1).is_ok())
+}
+/// "3 unread, Riya (direct message)", as the entry is called.
+fn is_chat_with(label: &str, who: &str) -> bool {
+    let (l, who) = (plain(label), plain(&chat_name(who)));
+    let Some((name, _)) = l.split_once(" (direct message)") else { return false };
+    let name = name.trim();
+    !who.is_empty() && (name == who || name.strip_suffix(&who).is_some_and(|s| s.ends_with(", ")))
 }
 
 fn wait_for(ms: u64, f: impl Fn() -> bool) -> bool {
@@ -128,27 +403,31 @@ fn at_box(search: bool, who: &str) -> bool {
         }
         // Often it is there, but the app waits for a click before it uses it.
         let w = unsafe { GetForegroundWindow() }.0 as isize;
-        let Some((_, e)) = h.all(w, BOXES)?.into_iter().find(|(name, e)| fits(name) && may(kind(e))) else { return Ok(false) };
+        let Some((_, e)) = h.all(w, BOXES)?.into_iter().find(|(_, e)| fits(&hand::label(e)) && may(kind(e))) else { return Ok(false) };
         unsafe { e.SetFocus()? };
         nap(120);
-        Ok::<_, windows::core::Error>(unsafe { h.focus()?.CurrentName()? }.to_string() == unsafe { e.CurrentName()? }.to_string())
+        Ok::<_, windows::core::Error>(hand::label(&h.focus()?) == hand::label(&e))
     };
     look().unwrap_or(false)
 }
 /// "Message @Riya". In a chat with somebody else the words must not land.
 fn is_message(label: &str, who: &str) -> bool {
-    let (l, who) = (label.to_lowercase(), chat_name(who).to_lowercase());
+    let (l, who) = (plain(label), plain(&chat_name(who)));
     if let Some(to) = l.strip_prefix("message ") {
         return !who.is_empty() && to.trim_start_matches(['@', '#']).trim() == who;
     }
     // WhatsApp names nobody, or the person at the end.
     l == "type a message" || l.strip_prefix("type a message to ").or(l.strip_prefix("type to ")).is_some_and(|t| t.trim_end_matches('.') == who)
 }
+/// Whether the box says itself whose it is.
+fn names(label: &str, who: &str) -> bool {
+    is_message(label, who) && label.to_lowercase() != "type a message"
+}
 /// For the log: the kinds of the boxes in front, and the first word of each name.
 fn boxes() -> String {
     let w = unsafe { GetForegroundWindow() }.0 as isize;
     let v = Hand::new().and_then(|h| h.all(w, BOXES));
-    v.map_or_else(|e| e.to_string(), |v| format!("boxes: {:?}", v.iter().take(8).map(|(n, e)| (kind(e).0, n.split(' ').next().unwrap_or_default().to_string())).collect::<Vec<_>>()))
+    v.map_or_else(|e| e.to_string(), |v| format!("boxes: {:?}", v.iter().take(8).map(|(n, e)| (kind(e).0, n.is_empty(), hand::label(e).split(' ').next().unwrap_or_default().to_string())).collect::<Vec<_>>()))
 }
 fn is_switcher(label: &str) -> bool {
     let l = label.to_lowercase();
@@ -301,6 +580,26 @@ mod tests {
             assert!(!is_message(s, "Riya"), "{s}");
         }
         assert!(!is_message("Message ", ""));
+        // Sent without a look only where the box names them.
+        assert!(names("Message @Riya", "Riya") && names("Type a message to Riya", "Riya") && !names("Type a message", "Riya") && !names("Message @Riyansh", "Riya"));
+        assert!(is_chat_with("Riya (direct message)", "Riya") && is_chat_with("2 unread, riya (direct message), online", "Riya"));
+        assert!(!is_chat_with("Maria (direct message)", "Ria") && !is_chat_with("Kabir, Riya (group message)", "Riya") && !is_chat_with("Riya", "Riya") && !is_chat_with(" (direct message)", ""));
+        assert!(words("\u{feff}\n").is_empty() && words("Haa  Dekhte\nh ") == "haadekhteh");
+    }
+    #[test]
+    fn finds_the_person_among_the_results() {
+        // As they stood on a real screen: the box, its results, a chat in the
+        // list at the left, a message and a tile on the page behind.
+        let of = [476, 211, 559, 55];
+        assert!(is_under(of, [469, 299, 573, 43]) && is_under(of, [469, 556, 573, 43]));
+        for at in [[72, 307, 219, 39], [297, 442, 917, 43], [1251, 462, 238, 130], [469, 120, 573, 43]] {
+            assert!(!is_under(of, at), "{at:?}");
+        }
+        let v = ["NovaMoonlight, nova2", "1 unread message, NovaMoon, nova", "general, The Hub"];
+        assert_eq!(which(&v, "NovaMoon"), Some(1));
+        assert_eq!(which(&["NovaMoon nova"], "novamoon"), Some(0));
+        assert!(which(&v, "Riya").is_none() && which(&v, "").is_none() && which(&[], "a").is_none());
+        assert!(is_message("Message @\u{2068}Riya ❤\u{fe0f}\u{2069}", "Riya ❤"));
     }
     #[test]
     fn knows_a_channel_from_a_person() {

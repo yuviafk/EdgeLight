@@ -51,6 +51,12 @@ pub fn material(kind: usize, w: u32, h: u32) -> Pix {
     paint(w, h, |x, y| (land(kind, x, y), 1.))
 }
 fn land(kind: usize, x: f32, y: f32) -> Rgb {
+    if kind == 4 {
+        // Waves of colour, as on a wallpaper, for the clear glass.
+        let wave = (x * 5. + (y * 3. + 0.6).sin() * 1.3).sin() * 0.5 + 0.5;
+        let c = mix([0.16, 0.3, 0.95], [0.98, 0.42, 0.62], wave);
+        return mix(c, [1., 0.78, 0.42], ((x * 3.1 - y * 2.2).sin() * 0.5 + 0.5).powi(3) * 0.8);
+    }
     let sky = |y: f32| match kind {
         0 => mix([0.1, 0.27, 0.5], [0.95, 0.62, 0.5], ((y - 0.08) * 2.1).powi(2)),
         1 => mix([0.5, 0.68, 0.9], [0.88, 0.93, 0.98], y * 1.7),

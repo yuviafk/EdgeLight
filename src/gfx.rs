@@ -1,4 +1,5 @@
 //! Drawing onto a see-through picture that becomes the window.
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use windows::core::{w, Interface, Result, PCWSTR};
@@ -66,12 +67,9 @@ pub enum Al {
     Right,
 }
 
-pub struct Gfx {
-    dc: HDC,
-    bmp: HBITMAP,
-    bits: *mut u8,
-    pub w: i32,
-    pub h: i32,
+/// What Windows draws with. It takes by far the most memory of all, so it is only
+/// there while something is drawn now and then.
+struct Engine {
     /// The window's own picture, and where drawing goes right now.
     main: ID2D1DCRenderTarget,
     rt: ID2D1RenderTarget,
@@ -79,17 +77,13 @@ pub struct Gfx {
     dw: IDWriteFactory,
     fonts: HashMap<(u32, bool, Al, bool), IDWriteTextFormat>,
     icons: HashMap<usize, ID2D1PathGeometry>,
-    pics: HashMap<String, ID2D1Bitmap>,
-    pub fade: f32,
-    pub scale: f32,
+    /// Made from `store` when they are first drawn.
+    pics: RefCell<HashMap<String, ID2D1Bitmap>>,
     /// Backgrounds that are drawn once and used until something about them changes.
     kept: Option<(Vec<i32>, ID2D1Bitmap)>,
-    /// On a light panel all that is white elsewhere is dark.
-    pub light: bool,
 }
-
-impl Gfx {
-    pub fn new() -> Result<Self> {
+impl Engine {
+    fn new() -> Result<Self> {
         unsafe {
             let f: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             // Drawn by the processor: the pictures are small and rare, and the
@@ -100,13 +94,81 @@ impl Gfx {
                 ..Default::default()
             })?;
             let dw = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            Ok(Self { dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), bits: std::ptr::null_mut(), w: 0, h: 0, rt: rt.cast()?, main: rt, f, dw, fonts: HashMap::new(), icons: HashMap::new(), pics: HashMap::new(), fade: 1., scale: 1., kept: None, light: false })
+            Ok(Self { rt: rt.cast()?, main: rt, f, dw, fonts: HashMap::new(), icons: HashMap::new(), pics: RefCell::default(), kept: None })
         }
+    }
+    fn bitmap(&self, p: &Pix) -> Option<ID2D1Bitmap> {
+        let bp = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96., dpiY: 96. };
+        unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.px.as_ptr().cast()), p.w * 4, &bp) }.ok()
+    }
+}
+/// Pictures that are worked out while drawing and can be worked out again.
+const MADE: [&str; 9] = ["veil ", "shade ", "scene ", "plate ", "shine ", "wear ", "sky ", "grain", "art old"];
+
+pub struct Gfx {
+    dc: HDC,
+    bmp: HBITMAP,
+    bits: *mut u8,
+    pub w: i32,
+    pub h: i32,
+    eng: Option<Engine>,
+    /// Covers, photos and icons, as they came.
+    store: HashMap<String, Pix>,
+    pub fade: f32,
+    pub scale: f32,
+    /// Where the window's part of the whole room begins, in dots.
+    pub origin: (i32, i32),
+    moved: std::cell::Cell<(f32, f32)>,
+    /// On a light panel all that is white elsewhere is dark.
+    pub light: bool,
+}
+
+impl Gfx {
+    pub fn new() -> Result<Self> {
+        let dc = unsafe { CreateCompatibleDC(None) };
+        Ok(Self { dc, bmp: HBITMAP::default(), bits: std::ptr::null_mut(), w: 0, h: 0, eng: Some(Engine::new()?), store: HashMap::new(), fade: 1., scale: 1., origin: (0, 0), moved: std::cell::Cell::new((0., 0.)), light: false })
+    }
+    fn e(&self) -> &Engine {
+        self.eng.as_ref().expect("made before anything is drawn")
+    }
+    fn em(&mut self) -> &mut Engine {
+        self.eng.as_mut().expect("made before anything is drawn")
+    }
+    /// A kept picture, ready to be drawn.
+    fn bit(&self, name: &str) -> Option<ID2D1Bitmap> {
+        let e = self.e();
+        if let Some(b) = e.pics.borrow().get(name) {
+            return Some(b.clone());
+        }
+        let b = e.bitmap(self.store.get(name)?)?;
+        e.pics.borrow_mut().insert(name.into(), b.clone());
+        Some(b)
+    }
+    pub fn asleep(&self) -> bool {
+        self.eng.is_none()
+    }
+    /// Lets go of everything that is only needed to draw. What is on the screen
+    /// stays there. The next `begin` makes it all again.
+    pub fn sleep(&mut self) {
+        self.eng = None;
+        if !self.bmp.is_invalid() {
+            unsafe {
+                // Only free once nothing holds it any more.
+                let _ = DeleteDC(self.dc);
+                let _ = DeleteObject(self.bmp.into());
+                self.dc = CreateCompatibleDC(None);
+            }
+        }
+        (self.bmp, self.bits, self.w, self.h) = (HBITMAP::default(), std::ptr::null_mut(), 0, 0);
     }
 
     pub fn size(&mut self, w: i32, h: i32) -> Result<()> {
         if (w, h) == (self.w, self.h) {
             return Ok(());
+        }
+        // It has the size of the window.
+        if let Some(e) = &mut self.eng {
+            e.kept = None;
         }
         unsafe {
             let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
@@ -121,34 +183,55 @@ impl Gfx {
         Ok(())
     }
 
+    /// Gets ready to draw. Reading the letters takes longest, so they are read too.
+    pub fn wake(&mut self) -> Result<()> {
+        if self.eng.is_none() {
+            self.eng = Some(Engine::new()?);
+            self.across("a", 12.);
+        }
+        Ok(())
+    }
     pub fn begin(&mut self, scale: f32) -> Result<()> {
+        self.wake()?;
         unsafe {
-            self.main.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.w, bottom: self.h })?;
-            self.rt.BeginDraw();
-            self.rt.Clear(None);
-            self.rt.SetTransform(&Matrix3x2 { M11: scale, M12: 0., M21: 0., M22: scale, M31: 0., M32: 0. });
-            self.rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            self.e().main.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.w, bottom: self.h })?;
+            self.e().rt.BeginDraw();
+            self.e().rt.Clear(None);
+            self.e().rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
         self.fade = 1.;
         self.scale = scale;
+        self.shift(0., 0.);
         Ok(())
     }
 
     /// Moves all that is drawn next to the right and down.
     pub fn shift(&self, x: f32, y: f32) {
-        unsafe { self.rt.SetTransform(&Matrix3x2 { M11: self.scale, M12: 0., M21: 0., M22: self.scale, M31: x * self.scale, M32: y * self.scale }) };
+        unsafe { self.e().rt.SetTransform(&Matrix3x2 { M11: self.scale, M12: 0., M21: 0., M22: self.scale, M31: x * self.scale - self.origin.0 as f32, M32: y * self.scale - self.origin.1 as f32 }) };
+        self.moved.set((x, y));
+    }
+    /// Draws something smaller or larger than it is made for. `to` gives the
+    /// place there that is at a place here.
+    pub fn zoom(&mut self, z: f32, f: impl FnOnce(&mut Self, &dyn Fn(f32, f32) -> (f32, f32))) {
+        let (was, (x, y)) = (self.scale, self.moved.get());
+        self.scale = was * z;
+        self.shift(x / z, y / z);
+        f(self, &|x, y| (x / z, y / z));
+        self.scale = was;
+        self.shift(x, y);
     }
 
     /// Puts the finished picture on the screen. Where it is empty, the mouse
     /// goes through to what is behind.
-    pub fn end(&mut self, hwnd: HWND) -> Result<()> {
+    pub fn end(&mut self, hwnd: HWND, org: (i32, i32)) -> Result<()> {
         unsafe {
-            self.rt.EndDraw(None, None)?;
+            self.e().rt.EndDraw(None, None)?;
             let _ = GdiFlush();
             let sz = SIZE { cx: self.w, cy: self.h };
             let at = POINT::default();
             let bl = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-            UpdateLayeredWindow(hwnd, None, None, Some(&sz), Some(self.dc), Some(&at), COLORREF(0), Some(&bl), ULW_ALPHA)
+            let to = POINT { x: org.0 + self.origin.0, y: org.1 + self.origin.1 };
+            UpdateLayeredWindow(hwnd, None, Some(&to), Some(&sz), Some(self.dc), Some(&at), COLORREF(0), Some(&bl), ULW_ALPHA)
         }
     }
 
@@ -167,11 +250,11 @@ impl Gfx {
     }
     fn brush(&self, c: C) -> Result<ID2D1SolidColorBrush> {
         let c = self.seen(c);
-        unsafe { self.rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: c.3 }, None) }
+        unsafe { self.e().rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: c.3 }, None) }
     }
     fn stops(&self, v: &[(f32, C)]) -> Result<ID2D1GradientStopCollection> {
-        let v: Vec<_> = v.iter().map(|(at, c)| D2D1_GRADIENT_STOP { position: *at, color: D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: 1. } }).collect();
-        unsafe { self.rt.CreateGradientStopCollection(&v, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) }
+        let v: Vec<_> = v.iter().map(|(at, c)| D2D1_GRADIENT_STOP { position: *at, color: D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: c.3 } }).collect();
+        unsafe { self.e().rt.CreateGradientStopCollection(&v, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) }
     }
     /// A shape in solid colours that run from one point to another.
     pub fn shape_run(&self, pts: &[(f32, f32)], a: (f32, f32), b: (f32, f32), v: &[(f32, C)], k: f32) {
@@ -179,8 +262,8 @@ impl Gfx {
         let m = D2D1_BRUSH_PROPERTIES { opacity: self.fade * k, transform: Matrix3x2 { M11: 1., M12: 0., M21: 0., M22: 1., M31: 0., M32: 0. } };
         let Ok(g) = self.geometry(pts, true) else { return };
         unsafe {
-            if let Ok(b) = self.stops(v).and_then(|s| self.rt.CreateLinearGradientBrush(&p, Some(&m), &s)) {
-                self.rt.FillGeometry(&g, &b, None);
+            if let Ok(b) = self.stops(v).and_then(|s| self.e().rt.CreateLinearGradientBrush(&p, Some(&m), &s)) {
+                self.e().rt.FillGeometry(&g, &b, None);
             }
         }
     }
@@ -192,7 +275,7 @@ impl Gfx {
         let name = format!("veil {kind} {b:?}");
         if !self.has(&name) {
             // Colours on their way to another leave many behind.
-            if self.pics.keys().filter(|k| k.starts_with("veil ")).count() > 24 {
+            if self.many("veil ") > 24 {
                 self.retain(|k| !k.starts_with("veil "));
             }
             const N: u32 = 64;
@@ -203,10 +286,10 @@ impl Gfx {
             }).collect();
             self.keep(&name, &Pix { w: N, h: N, px });
         }
-        let p = self.pics.get(&name)?;
+        let p = &self.bit(&name)?;
         let bp = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
         let m = D2D1_BRUSH_PROPERTIES { opacity: c.3, transform: Matrix3x2 { M11: at.w / 64., M12: 0., M21: 0., M22: at.h / 64., M31: at.x, M32: at.y } };
-        unsafe { self.rt.CreateBitmapBrush(p, Some(&bp), Some(&m)).ok() }
+        unsafe { self.e().rt.CreateBitmapBrush(p, Some(&bp), Some(&m)).ok() }
     }
     /// A soft round light, strongest in the middle.
     pub fn glow(&mut self, x: f32, y: f32, rad: f32, c: C) {
@@ -216,52 +299,52 @@ impl Gfx {
         let q = r(x - rad, y - rad, rad * 2., rad * 2.);
         let soft = |x: f32, y: f32| { let d = ((x - 0.5).hypot(y - 0.5) * 2.).min(1.); (1. - d * d).powi(2) };
         if let Some(b) = self.veil("glow", c, q, soft) {
-            unsafe { self.rt.FillRectangle(&q.d2d(), &b) };
+            unsafe { self.e().rt.FillRectangle(&q.d2d(), &b) };
         }
     }
     /// Draws something once and keeps it for as long as `key` stays the same.
     /// With no key it is drawn as always.
     pub fn once(&mut self, key: Option<Vec<i32>>, f: impl FnOnce(&mut Self)) {
         let Some(key) = key else {
-            self.kept = None;
+            self.em().kept = None;
             return f(self);
         };
         unsafe {
-            if self.kept.as_ref().is_none_or(|k| k.0 != key) {
-                self.kept = None;
-                let Ok(t) = self.rt.CreateCompatibleRenderTarget(None, Some(&D2D_SIZE_U { width: self.w as u32, height: self.h as u32 }), None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE) else { return f(self) };
+            if self.e().kept.as_ref().is_none_or(|k| k.0 != key) {
+                self.em().kept = None;
+                let Ok(t) = self.e().rt.CreateCompatibleRenderTarget(None, Some(&D2D_SIZE_U { width: self.w as u32, height: self.h as u32 }), None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE) else { return f(self) };
                 let Ok(to) = t.cast::<ID2D1RenderTarget>() else { return f(self) };
                 let mut m = Matrix3x2::default();
-                self.rt.GetTransform(&mut m);
-                let was = std::mem::replace(&mut self.rt, to);
-                self.rt.SetDpi(96., 96.);
-                self.rt.BeginDraw();
-                self.rt.Clear(None);
-                self.rt.SetTransform(&m);
+                self.e().rt.GetTransform(&mut m);
+                let was = std::mem::replace(&mut self.em().rt, to);
+                self.e().rt.SetDpi(96., 96.);
+                self.e().rt.BeginDraw();
+                self.e().rt.Clear(None);
+                self.e().rt.SetTransform(&m);
                 f(self);
-                let done = self.rt.EndDraw(None, None);
-                self.rt = was;
+                let done = self.e().rt.EndDraw(None, None);
+                self.em().rt = was;
                 if let Ok(b) = done.and_then(|()| t.GetBitmap()) {
-                    self.kept = Some((key, b));
+                    self.em().kept = Some((key, b));
                 }
             }
-            if let Some((_, b)) = &self.kept {
+            if let Some((_, b)) = &self.e().kept {
                 let mut m = Matrix3x2::default();
-                self.rt.GetTransform(&mut m);
-                self.rt.SetTransform(&Matrix3x2 { M11: 1., M12: 0., M21: 0., M22: 1., M31: 0., M32: 0. });
-                self.rt.DrawBitmap(b, None, self.fade, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
-                self.rt.SetTransform(&m);
+                self.e().rt.GetTransform(&mut m);
+                self.e().rt.SetTransform(&Matrix3x2 { M11: 1., M12: 0., M21: 0., M22: 1., M31: 0., M32: 0. });
+                self.e().rt.DrawBitmap(b, None, self.fade, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+                self.e().rt.SetTransform(&m);
             }
         }
     }
     pub fn fill(&self, q: R, rad: f32, c: C) {
         if let Ok(b) = self.brush(c) {
-            unsafe { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2d(), radiusX: rad, radiusY: rad }, &b) };
+            unsafe { self.e().rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2d(), radiusX: rad, radiusY: rad }, &b) };
         }
     }
     pub fn ring(&self, q: R, rad: f32, c: C, t: f32) {
         if let Ok(b) = self.brush(c) {
-            unsafe { self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2d(), radiusX: rad, radiusY: rad }, &b, t, None) };
+            unsafe { self.e().rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2d(), radiusX: rad, radiusY: rad }, &b, t, None) };
         }
     }
     pub fn dot(&self, x: f32, y: f32, rad: f32, c: C) {
@@ -270,7 +353,7 @@ impl Gfx {
 
     fn geometry(&self, pts: &[(f32, f32)], close: bool) -> Result<ID2D1PathGeometry> {
         unsafe {
-            let g = self.f.CreatePathGeometry()?;
+            let g = self.e().f.CreatePathGeometry()?;
             let s = g.Open()?;
             let v: Vec<Vector2> = pts.iter().map(|p| Vector2 { X: p.0, Y: p.1 }).collect();
             if let Some(a) = v.first() {
@@ -285,7 +368,7 @@ impl Gfx {
 
     fn round(&self) -> Option<ID2D1StrokeStyle> {
         let p = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10., ..Default::default() };
-        unsafe { self.f.CreateStrokeStyle(&p, None).ok() }
+        unsafe { self.e().f.CreateStrokeStyle(&p, None).ok() }
     }
 
     pub fn line(&self, pts: &[(f32, f32)], c: C, t: f32) {
@@ -293,7 +376,7 @@ impl Gfx {
             return;
         }
         if let (Ok(g), Ok(b)) = (self.geometry(pts, false), self.brush(c)) {
-            unsafe { self.rt.DrawGeometry(&g, &b, t, self.round().as_ref()) };
+            unsafe { self.e().rt.DrawGeometry(&g, &b, t, self.round().as_ref()) };
         }
     }
 
@@ -301,13 +384,13 @@ impl Gfx {
     pub fn dashes(&self, pts: &[(f32, f32)], c: C) {
         let p = D2D1_STROKE_STYLE_PROPERTIES { dashStyle: D2D1_DASH_STYLE_CUSTOM, miterLimit: 10., ..Default::default() };
         if let (Ok(g), Ok(b)) = (self.geometry(pts, true), self.brush(c)) {
-            unsafe { self.rt.DrawGeometry(&g, &b, 1., self.f.CreateStrokeStyle(&p, Some(&[4., 3.])).ok().as_ref()) };
+            unsafe { self.e().rt.DrawGeometry(&g, &b, 1., self.e().f.CreateStrokeStyle(&p, Some(&[4., 3.])).ok().as_ref()) };
         }
     }
 
     pub fn shape(&self, pts: &[(f32, f32)], c: C) {
         if let (Ok(g), Ok(b)) = (self.geometry(pts, true), self.brush(c)) {
-            unsafe { self.rt.FillGeometry(&g, &b, None) };
+            unsafe { self.e().rt.FillGeometry(&g, &b, None) };
         }
     }
 
@@ -319,13 +402,13 @@ impl Gfx {
         }
         let Ok(g) = self.geometry(pts, true) else { return };
         let fill = |name: &str, kx: f32, ky: f32, x: f32, y: f32, mode| {
-            let Some(p) = self.pics.get(name) else { return false };
+            let Some(p) = &self.bit(name) else { return false };
             let bp = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: mode, extendModeY: mode, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
             let (s, m) = (unsafe { p.GetSize() }, Matrix3x2 { M11: kx, M12: 0., M21: 0., M22: ky, M31: x, M32: y });
             let m = if kx > 0. && ky > 0. { m } else { Matrix3x2 { M11: at.w / s.width, M22: at.h / s.height, ..m } };
             unsafe {
-                if let Ok(b) = self.rt.CreateBitmapBrush(p, Some(&bp), Some(&D2D1_BRUSH_PROPERTIES { opacity: self.fade, transform: m })) {
-                    self.rt.FillGeometry(&g, &b, None);
+                if let Ok(b) = self.e().rt.CreateBitmapBrush(p, Some(&bp), Some(&D2D1_BRUSH_PROPERTIES { opacity: self.fade, transform: m })) {
+                    self.e().rt.FillGeometry(&g, &b, None);
                 }
             }
             true
@@ -337,7 +420,39 @@ impl Gfx {
             self.shape(pts, c);
         }
         let k = 1. / self.scale;
-        fill("grain", k, k, 0., 0., D2D1_EXTEND_MODE_WRAP);
+        fill("grain", k, k, self.origin.0 as f32 * k, self.origin.1 as f32 * k, D2D1_EXTEND_MODE_WRAP);
+    }
+    /// The edge of liquid glass: what is behind is pressed together there, more
+    /// and more towards the outside, and light also falls out of the far corner.
+    /// `line` goes along the edge, `back` is where the picture behind lies.
+    pub fn lens(&mut self, line: &[(f32, f32)], back: R, at: R) {
+        let Some(p) = &self.bit("lens") else { return };
+        // Small things have a thin edge.
+        let deep = 13f32.min(at.w / 5.).min(at.h / 5.);
+        if deep < 2. {
+            return;
+        }
+        const N: usize = 6;
+        let (s, mid) = (unsafe { p.GetSize() }, (at.x + at.w / 2., at.y + at.h / 2.));
+        for i in 0..N {
+            let k = (i as f32 + 0.5) / N as f32;
+            let Ok(g) = self.geometry(&inset(line, deep * k), false) else { return };
+            let z = 1. - 0.34 * (1. - k).powi(2);
+            let m = Matrix3x2 { M11: back.w / s.width * z, M12: 0., M21: 0., M22: back.h / s.height * z, M31: mid.0 + (back.x - mid.0) * z, M32: mid.1 + (back.y - mid.1) * z };
+            let bp = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_MIRROR, extendModeY: D2D1_EXTEND_MODE_MIRROR, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
+            unsafe {
+                if let Ok(b) = self.e().rt.CreateBitmapBrush(p, Some(&bp), Some(&D2D1_BRUSH_PROPERTIES { opacity: self.fade * (1. - k * k), transform: m })) {
+                    self.e().rt.DrawGeometry(&g, &b, deep / N as f32 + 0.35, self.round().as_ref());
+                }
+            }
+        }
+        let white = C(1., 1., 1., 1.);
+        let Some(b) = self.veil("glint", white, at, |x, y| (x * 0.4 + y * 0.85 - 0.6).max(0.).powf(1.2) * 1.6) else { return };
+        let Ok(g) = self.geometry(&inset(line, 1.), false) else { return };
+        unsafe {
+            b.SetOpacity(self.fade * 0.8);
+            self.e().rt.DrawGeometry(&g, &b, 1.6, self.round().as_ref());
+        }
     }
     /// Light on the edge of the glass: bright where it comes from, up on the
     /// left, and nearly gone on the other side.
@@ -346,9 +461,9 @@ impl Gfx {
         let Ok(g) = self.geometry(pts, false) else { return };
         unsafe {
             b.SetOpacity(c.3 * self.fade * 0.2);
-            self.rt.DrawGeometry(&g, &b, 3.4, self.round().as_ref());
+            self.e().rt.DrawGeometry(&g, &b, 3.4, self.round().as_ref());
             b.SetOpacity(c.3 * self.fade);
-            self.rt.DrawGeometry(&g, &b, 1., self.round().as_ref());
+            self.e().rt.DrawGeometry(&g, &b, 1., self.round().as_ref());
         }
     }
     /// A wide, soft shadow around a rounded box. It is worked out small and
@@ -359,7 +474,7 @@ impl Gfx {
         let (w, h) = (((q.w + OUT * 2.) / STEP).ceil() as u32, ((q.h + OUT * 2.) / STEP).ceil() as u32);
         let name = format!("shade {w} {h} {rad}");
         if !self.has(&name) {
-            if self.pics.keys().filter(|k| k.starts_with("shade ")).count() > 12 {
+            if self.many("shade ") > 12 {
                 self.retain(|k| !k.starts_with("shade "));
             }
             let (hw, hh) = (w as f32 * STEP / 2. - OUT, h as f32 * STEP / 2. - OUT);
@@ -372,43 +487,64 @@ impl Gfx {
             }).collect();
             self.keep(&name, &Pix { w, h, px });
         }
-        let Some(p) = self.pics.get(&name) else { return };
+        let Some(p) = &self.bit(&name) else { return };
         let to = r(q.x - OUT, q.y - OUT + 5., w as f32 * STEP, h as f32 * STEP);
-        unsafe { self.rt.DrawBitmap(p, Some(&to.d2d()), self.fade * k, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+        unsafe { self.e().rt.DrawBitmap(p, Some(&to.d2d()), self.fade * k, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
     }
 
+    /// Lets go of what can be made again when the panel opens.
+    pub fn rest(&mut self) {
+        if let Some(e) = &mut self.eng {
+            e.kept = None;
+        }
+        self.retain(|k| !MADE.iter().any(|n| k.starts_with(n)));
+    }
+    fn many(&self, kind: &str) -> usize {
+        self.e().pics.borrow().keys().filter(|k| k.starts_with(kind)).count()
+    }
     pub fn has(&self, name: &str) -> bool {
-        self.pics.contains_key(name)
+        self.store.contains_key(name) || self.eng.as_ref().is_some_and(|e| e.pics.borrow().contains_key(name))
     }
     pub fn retain(&mut self, f: impl Fn(&str) -> bool) {
-        self.pics.retain(|k, _| f(k));
+        self.store.retain(|k, _| f(k));
+        if let Some(e) = &self.eng {
+            e.pics.borrow_mut().retain(|k, _| f(k));
+        }
     }
     pub fn forget(&mut self, name: &str) {
-        self.pics.remove(name);
+        self.retain(|k| k != name);
     }
     /// Gives a kept picture another name.
     pub fn rename(&mut self, from: &str, to: &str) {
-        if let Some(p) = self.pics.remove(from) {
-            self.pics.insert(to.into(), p);
+        if let Some(p) = self.store.remove(from) {
+            self.keep(to, &p);
         }
+        self.forget(from);
     }
     pub fn keep(&mut self, name: &str, p: &Pix) {
-        let bp = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96., dpiY: 96. };
-        if let Ok(b) = unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.px.as_ptr().cast()), p.w * 4, &bp) } {
-            self.pics.insert(name.into(), b);
+        if MADE.iter().any(|n| name.starts_with(n)) && name != "art old" {
+            if let Some(e) = &self.eng {
+                let b = e.bitmap(p);
+                b.map(|b| e.pics.borrow_mut().insert(name.into(), b));
+            }
+            return;
         }
+        if let Some(e) = &self.eng {
+            e.pics.borrow_mut().remove(name);
+        }
+        self.store.insert(name.into(), p.clone());
     }
 
     /// A kept picture, cropped to fill the rounded box.
     pub fn pic(&self, name: &str, q: R, rad: f32) -> bool {
-        let Some(p) = self.pics.get(name) else { return false };
+        let Some(p) = &self.bit(name) else { return false };
         unsafe {
             let s = p.GetSize();
             let k = (q.w / s.width).max(q.h / s.height);
             let bp = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
             let m = D2D1_BRUSH_PROPERTIES { opacity: self.fade, transform: Matrix3x2 { M11: k, M12: 0., M21: 0., M22: k, M31: q.x + (q.w - s.width * k) / 2., M32: q.y + (q.h - s.height * k) / 2. } };
-            if let Ok(b) = self.rt.CreateBitmapBrush(p, Some(&bp), Some(&m)) {
-                self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2d(), radiusX: rad, radiusY: rad }, &b);
+            if let Ok(b) = self.e().rt.CreateBitmapBrush(p, Some(&bp), Some(&m)) {
+                self.e().rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2d(), radiusX: rad, radiusY: rad }, &b);
             }
         }
         true
@@ -420,7 +556,7 @@ impl Gfx {
     }
     /// The same, only partly there.
     pub fn disc(&self, name: &str, cx: f32, cy: f32, rad: f32, deg: f32, k0: f32) -> bool {
-        let Some(p) = self.pics.get(name) else { return false };
+        let Some(p) = &self.bit(name) else { return false };
         unsafe {
             let s = p.GetSize();
             let k = 2. * rad / s.width.min(s.height);
@@ -429,23 +565,23 @@ impl Gfx {
             let (w, h) = (s.width / 2., s.height / 2.);
             let bp = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
             let m = D2D1_BRUSH_PROPERTIES { opacity: self.fade * k0, transform: Matrix3x2 { M11: a, M12: b, M21: -b, M22: a, M31: cx - w * a + h * b, M32: cy - w * b - h * a } };
-            if let Ok(b) = self.rt.CreateBitmapBrush(p, Some(&bp), Some(&m)) {
-                self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(cx - rad, cy - rad, rad * 2., rad * 2.).d2d(), radiusX: rad, radiusY: rad }, &b);
+            if let Ok(b) = self.e().rt.CreateBitmapBrush(p, Some(&bp), Some(&m)) {
+                self.e().rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(cx - rad, cy - rad, rad * 2., rad * 2.).d2d(), radiusX: rad, radiusY: rad }, &b);
             }
         }
         true
     }
 
     pub fn clip(&self, q: R) {
-        unsafe { self.rt.PushAxisAlignedClip(&q.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+        unsafe { self.e().rt.PushAxisAlignedClip(&q.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
     }
     pub fn unclip(&self) {
-        unsafe { self.rt.PopAxisAlignedClip() };
+        unsafe { self.e().rt.PopAxisAlignedClip() };
     }
 
     fn font(&mut self, size: f32, bold: bool, al: Al, wrap: bool) -> Result<IDWriteTextFormat> {
         let k = ((size * 10.) as u32, bold, al, wrap);
-        if let Some(f) = self.fonts.get(&k) {
+        if let Some(f) = self.e().fonts.get(&k) {
             return Ok(f.clone());
         }
         unsafe {
@@ -453,13 +589,13 @@ impl Gfx {
             // Falls back to the plain Segoe UI by itself where this one is missing.
             let mut have = BOOL_FALSE;
             let mut coll = None;
-            self.dw.GetSystemFontCollection(&mut coll, false)?;
+            self.e().dw.GetSystemFontCollection(&mut coll, false)?;
             if let Some(c) = &coll {
                 let mut i = 0;
                 c.FindFamilyName(w!("Segoe UI Variable Text"), &mut i, &mut have)?;
             }
             let fam: PCWSTR = if have.as_bool() { w!("Segoe UI Variable Text") } else { w!("Segoe UI") };
-            let f = self.dw.CreateTextFormat(fam, None, wt, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+            let f = self.e().dw.CreateTextFormat(fam, None, wt, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
             f.SetTextAlignment(match al {
                 Al::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Al::Mid => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -471,9 +607,9 @@ impl Gfx {
                 f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             }
-            let sign = self.dw.CreateEllipsisTrimmingSign(&f)?;
+            let sign = self.e().dw.CreateEllipsisTrimmingSign(&f)?;
             f.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &sign)?;
-            self.fonts.insert(k, f.clone());
+            self.em().fonts.insert(k, f.clone());
             Ok(f)
         }
     }
@@ -490,15 +626,15 @@ impl Gfx {
         let s = short(s);
         let (Ok(f), Ok(b)) = (self.font(size, bold, al, wrap), self.brush(c)) else { return };
         let t: Vec<u16> = if wrap { s.encode_utf16().collect() } else { s.replace(['\n', '\r'], " ").encode_utf16().collect() };
-        unsafe { self.rt.DrawText(&t, &f, &q.d2d(), &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL) };
+        unsafe { self.e().rt.DrawText(&t, &f, &q.d2d(), &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL) };
     }
     /// Wrapped words. Those near the top and bottom of `view` are fainter, by
     /// how far the soft edges there reach.
-    pub fn verse(&mut self, s: &str, q: R, size: f32, bold: bool, c: C, view: R, soft: (f32, f32)) {
+    pub fn verse(&mut self, s: &str, q: R, (size, bold, al): (f32, bool, Al), c: C, view: R, soft: (f32, f32)) {
         let mid = q.y + q.h / 2. - view.y;
         let k = |d: f32, soft: f32| if soft > 0. { (d / soft).clamp(0., 1.) } else { 1. };
         let k = k(mid, soft.0).min(k(view.h - mid, soft.1));
-        self.write(s, q, size, bold, Al::Left, c.a(k * k * (3. - 2. * k)), true);
+        self.write(s, q, size, bold, al, c.a(k * k * (3. - 2. * k)), true);
     }
     /// How wide words are on one line.
     pub fn across(&mut self, s: &str, size: f32) -> f32 {
@@ -514,7 +650,7 @@ impl Gfx {
         let t: Vec<u16> = s.encode_utf16().collect();
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe {
-            if let Ok(l) = self.dw.CreateTextLayout(&t, &f, wide, 4000.) {
+            if let Ok(l) = self.e().dw.CreateTextLayout(&t, &f, wide, 4000.) {
                 let _ = l.GetMetrics(&mut m);
             }
         }
@@ -523,26 +659,30 @@ impl Gfx {
 
     /// A 24 px icon at any size; outlined, or filled when `solid`.
     pub fn icon(&mut self, d: &'static str, cx: f32, cy: f32, size: f32, c: C, solid: bool) {
+        self.outline(d, cx, cy, size, c, if solid { 0. } else { 1.5 });
+    }
+    /// The same with lines of this width; filled when it is 0.
+    pub fn outline(&mut self, d: &'static str, cx: f32, cy: f32, size: f32, c: C, wide: f32) {
         let k = d.as_ptr() as usize;
-        if !self.icons.contains_key(&k) {
-            if let Ok(g) = svg(&self.f, d) {
-                self.icons.insert(k, g);
+        if !self.e().icons.contains_key(&k) {
+            if let Ok(g) = svg(&self.e().f, d) {
+                self.em().icons.insert(k, g);
             }
         }
-        let (Some(g), Ok(b)) = (self.icons.get(&k), self.brush(c)) else { return };
+        let (Some(g), Ok(b)) = (self.e().icons.get(&k), self.brush(c)) else { return };
         unsafe {
             let mut was = Matrix3x2::default();
-            self.rt.GetTransform(&mut was);
+            self.e().rt.GetTransform(&mut was);
             let z = size / 24.;
             let (tx, ty) = (cx - size / 2., cy - size / 2.);
             let m = Matrix3x2 { M11: was.M11 * z, M12: 0., M21: 0., M22: was.M22 * z, M31: was.M31 + tx * was.M11, M32: was.M32 + ty * was.M22 };
-            self.rt.SetTransform(&m);
-            if solid {
-                self.rt.FillGeometry(g, &b, None);
+            self.e().rt.SetTransform(&m);
+            if wide == 0. {
+                self.e().rt.FillGeometry(g, &b, None);
             } else {
-                self.rt.DrawGeometry(g, &b, 1.5 / z, self.round().as_ref());
+                self.e().rt.DrawGeometry(g, &b, wide / z, self.round().as_ref());
             }
-            self.rt.SetTransform(&was);
+            self.e().rt.SetTransform(&was);
         }
     }
 }
@@ -754,6 +894,49 @@ pub fn png(b: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+/// The same line, moved to the inside by `d`. Where it would turn back on
+/// itself in a tight corner, those points are left out.
+fn inset(all: &[(f32, f32)], d: f32) -> Vec<(f32, f32)> {
+    let mut v: Vec<(f32, f32)> = Vec::with_capacity(all.len());
+    for p in all {
+        if v.last().is_none_or(|l| (l.0 - p.0).hypot(l.1 - p.1) > 0.5) {
+            v.push(*p);
+        }
+    }
+    let n = v.len();
+    if n < 3 {
+        return v;
+    }
+    let around: f32 = (0..n).map(|i| { let (a, b) = (v[i], v[(i + 1) % n]); a.0 * b.1 - b.0 * a.1 }).sum();
+    let closed = (v[0].0 - v[n - 1].0).hypot(v[0].1 - v[n - 1].1) < 0.6;
+    let mut out: Vec<(f32, f32)> = Vec::with_capacity(n);
+    let mut from = v[0];
+    for i in 0..n {
+        let a = if i > 0 { v[i - 1] } else if closed { v[n - 2] } else { v[0] };
+        let b = if i + 1 < n { v[i + 1] } else if closed { v[1] } else { v[n - 1] };
+        let (x, y) = (b.0 - a.0, b.1 - a.1);
+        let l = x.hypot(y).max(0.001) * around.signum();
+        let q = (v[i].0 - y / l * d, v[i].1 + x / l * d);
+        if let Some(o) = out.last() {
+            if (q.0 - o.0) * (v[i].0 - from.0) + (q.1 - o.1) * (v[i].1 - from.1) <= 0. {
+                continue;
+            }
+        }
+        from = v[i];
+        out.push(q);
+    }
+    out
+}
+/// Half as wide and high.
+pub fn halve(p: &Pix) -> Pix {
+    let (w, h) = ((p.w / 2).max(1), (p.h / 2).max(1));
+    let at = |x: u32, y: u32, c: u32| u32::from(p.px[((y.min(p.h - 1) * p.w + x.min(p.w - 1)) * 4 + c) as usize]);
+    let px = (0..h * w * 4).map(|i| {
+        let (x, y, c) = (i / 4 % w * 2, i / 4 / w * 2, i % 4);
+        ((at(x, y, c) + at(x + 1, y, c) + at(x, y + 1, c) + at(x + 1, y + 1, c)) / 4) as u8
+    }).collect();
+    Pix { w, h, px }
+}
 /// What the glass is made of.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Glass {
@@ -808,15 +991,28 @@ fn grain() -> Pix {
 }
 
 pub fn blur(p: &mut Pix, rad: i32) {
-    let (w, h) = (p.w as i32, p.h as i32);
+    let (w, h) = (p.w as usize, p.h as usize);
+    let n = (rad * 2 + 1) as u32;
+    let mut line = vec![[0u8; 4]; w.max(h)];
     for _ in 0..3 {
-        for (n, m, a, b) in [(w, h, 1, w), (h, w, w, 1)] {
-            let src = p.px.clone();
-            for j in 0..m {
-                for i in 0..n {
+        for (long, many, a, b) in [(w, h, 1, w), (h, w, w, 1)] {
+            for j in 0..many {
+                for (i, l) in line[..long].iter_mut().enumerate() {
+                    let at = (i * a + j * b) * 4;
+                    l.copy_from_slice(&p.px[at..at + 4]);
+                }
+                // The sum goes along: one comes in and one goes out.
+                let get = |i: i32| line[i.clamp(0, long as i32 - 1) as usize];
+                let mut sum = [0u32; 4];
+                for o in -rad..=rad {
+                    (0..4).for_each(|c| sum[c] += u32::from(get(o)[c]));
+                }
+                for i in 0..long {
+                    let at = (i * a + j * b) * 4;
+                    let (next, gone) = (get(i as i32 + rad + 1), get(i as i32 - rad));
                     for c in 0..4 {
-                        let s: u32 = (-rad..=rad).map(|o| u32::from(src[(((i + o).clamp(0, n - 1) * a + j * b) * 4 + c) as usize])).sum();
-                        p.px[((i * a + j * b) * 4 + c) as usize] = (s / (rad * 2 + 1) as u32) as u8;
+                        p.px[at + c] = (sum[c] / n) as u8;
+                        sum[c] = sum[c] + u32::from(next[c]) - u32::from(gone[c]);
                     }
                 }
             }
@@ -856,4 +1052,72 @@ pub fn hsv(h: f32, s: f32, v: f32) -> C {
         v - v * s * k.min(4. - k).clamp(0., 1.)
     };
     C(f(5.), f(3.), f(1.), 1.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_blur_is_the_mean_around() {
+        let mut seed = 77;
+        let src: Vec<u8> = (0..23 * 9 * 4).map(|_| (noise(&mut seed) * 255.) as u8).collect();
+        for rad in [1, 4, 12] {
+            let mut p = Pix { w: 23, h: 9, px: src.clone() };
+            blur(&mut p, rad);
+            // Slowly, place by place.
+            let mut q = src.clone();
+            for _ in 0..3 {
+                for (n, m, a, b) in [(23, 9, 1, 23), (9, 23, 23, 1)] {
+                    let was = q.clone();
+                    for j in 0..m {
+                        for i in 0..n {
+                            for c in 0..4 {
+                                let s: i32 = (-rad..=rad).map(|o| i32::from(was[(((i + o).clamp(0, n - 1) * a + j * b) * 4 + c) as usize])).sum();
+                                q[((i * a + j * b) * 4 + c) as usize] = (s / (rad * 2 + 1)) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(p.px, q);
+        }
+    }
+    #[test]
+    fn it_wakes_with_all_its_pictures() {
+        let mut g = Gfx::new().unwrap();
+        let q = r(0., 0., 8., 8.);
+        let look = |g: &mut Gfx| {
+            g.size(8, 8).unwrap();
+            g.begin(1.).unwrap();
+            g.pic("art", q, 0.);
+            unsafe { g.e().rt.EndDraw(None, None).unwrap() };
+            unsafe { std::slice::from_raw_parts(g.bits, 4) }.to_vec()
+        };
+        g.keep("art", &Pix { w: 2, h: 2, px: [9, 80, 200, 255].repeat(4) });
+        let first = look(&mut g);
+        assert!(first[2] > 190, "{first:?}");
+        for _ in 0..3 {
+            g.sleep();
+            assert!(g.asleep() && g.has("art"));
+        }
+        // What comes in the meantime is there too.
+        g.rename("art", "art old");
+        g.keep("art", &Pix { w: 1, h: 1, px: vec![250, 0, 0, 255] });
+        assert!(look(&mut g)[0] > 240 && g.has("art old"));
+        g.rename("art old", "art");
+        assert_eq!(look(&mut g), first);
+    }
+    #[test]
+    fn an_edge_moves_inwards() {
+        // A box, drawn in both directions.
+        let mut b: Vec<(f32, f32)> = (0..=9).map(|i| (i as f32 * 10., 0.)).chain((1..=9).map(|i| (90., i as f32 * 10.))).chain((0..9).rev().map(|i| (i as f32 * 10., 90.))).chain((0..9).rev().map(|i| (0., i as f32 * 10.))).collect();
+        for _ in 0..2 {
+            let v = inset(&b, 6.);
+            assert!(v.len() > 20 && v.iter().all(|p| p.0 > 3. && p.0 < 87. && p.1 > 3. && p.1 < 87.), "{v:?}");
+            b.reverse();
+        }
+        assert!(inset(&[(1., 1.), (1., 1.1)], 5.).len() < 3);
+        let p = halve(&Pix { w: 2, h: 2, px: [0, 10, 20, 255, 4, 10, 20, 255, 0, 10, 20, 255, 4, 10, 20, 255].to_vec() });
+        assert_eq!((p.w, p.h, p.px), (1, 1, vec![2, 10, 20, 255]));
+    }
 }
